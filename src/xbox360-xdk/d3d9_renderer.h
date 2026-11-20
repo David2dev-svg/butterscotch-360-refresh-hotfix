@@ -10,6 +10,19 @@
 // Vertex: position(4f), texcoord(2f), color(4f)
 #define D3D9_VERTEX_STRIDE 40
 
+// ===[ surface_create support ]===
+#ifndef D3D9_MAX_SURFACES
+#define D3D9_MAX_SURFACES 16
+#endif
+
+typedef struct {
+    void*   texture;   // IDirect3DTexture9*
+    void*   level;     // IDirect3DSurface9*
+    int32_t w;
+    int32_t h;
+    bool    inUse;
+} D3D9SurfaceSlot;
+
 typedef struct {
     Renderer base; // Must be first field
 
@@ -23,6 +36,7 @@ typedef struct {
     // Sprite batch state
     int32_t quadCount;
     int32_t currentTextureIndex;
+    int32_t pendingSurfaceSlot;   // -1 when currentTextureIndex is a data.win page or app surface
     uint8_t* vertexData; // CPU-side staging (D3D9_MAX_QUADS * D3D9_VERTS_PER_QUAD * D3D9_VERTEX_STRIDE)
 
     // Textures loaded from TXTR pages (decoded PNG -> D3D textures)
@@ -46,6 +60,7 @@ typedef struct {
     int32_t gameW, gameH;
     int32_t screenW, screenH;
     bool renderingToApplicationSurface;
+    D3D9SurfaceSlot surfaceSlots[D3D9_MAX_SURFACES];
 
     // Backing render target for GameMaker's application_surface.
     // Other dynamic surfaces are still unsupported on this backend.

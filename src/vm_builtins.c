@@ -9026,6 +9026,15 @@ static RValue builtin_surface_reset_target(VMContext* ctx, MAYBE_UNUSED RValue* 
         xdkTraceRoomIndex(ctx), xdkTraceRoomName(ctx));
     return RValue_makeReal(0.0);
 }
+static RValue builtin_try_hook(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    (void)ctx;
+    return RValue_makeReal(0.0);
+}
+static RValue builtin_try_unhook(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    (void)ctx;
+    return RValue_makeReal(0.0);
+}
+
 
 static RValue builtin_surface_get_target(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
     Runner* runner = ctx->runner;
@@ -13542,6 +13551,7 @@ static RValue builtin_texture_get_uvs(VMContext* ctx, MAYBE_UNUSED RValue* args,
     return RValue_makeArray(out);
 }
 
+
 // ===[ REGISTRATION ]===
 
 void VMBuiltins_registerAll(VMContext* ctx) {
@@ -14123,6 +14133,8 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "surface_resize", builtin_surface_resize);
     VM_registerBuiltin(ctx, "surface_copy", builtin_surface_copy);
     VM_registerBuiltin(ctx, "surface_copy_part", builtin_surface_copy_part);
+    VM_registerBuiltin(ctx, "@@try_hook@@", builtin_try_hook);
+    VM_registerBuiltin(ctx, "@@try_unhook@@", builtin_try_unhook);
 
     // Sprite info
     VM_registerBuiltin(ctx, "sprite_add", builtin_sprite_add);

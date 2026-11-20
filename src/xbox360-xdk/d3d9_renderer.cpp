@@ -242,6 +242,13 @@ static void flushBatch(D3D9Renderer* dr) {
     // Bind texture
     if (dr->currentTextureIndex >= 0 && (uint32_t)dr->currentTextureIndex < dr->textureCount) {
         dev->SetTexture(0, (IDirect3DBaseTexture9*)dr->textures[dr->currentTextureIndex]);
+    } else if (dr->currentTextureIndex == -2 && dr->appSurfaceTexture) {
+        dev->SetTexture(0, (IDirect3DBaseTexture9*)dr->appSurfaceTexture);
+    } else if (dr->currentTextureIndex == -3
+               && dr->pendingSurfaceSlot >= 0
+               && dr->pendingSurfaceSlot < D3D9_MAX_SURFACES
+               && dr->surfaceSlots[dr->pendingSurfaceSlot].inUse) {
+        dev->SetTexture(0, (IDirect3DBaseTexture9*)dr->surfaceSlots[dr->pendingSurfaceSlot].texture);
     } else {
         dev->SetTexture(0, (IDirect3DBaseTexture9*)dr->whiteTexture);
     }
@@ -258,6 +265,7 @@ static void flushBatch(D3D9Renderer* dr) {
 static bool loadTextureBytes(D3D9Renderer* dr, uint32_t index, const uint8_t* bytes, int byteSize, const char* label);
 static bool loadExternalTexturePage(D3D9Renderer* dr, uint32_t index);
 static bool d3d9SetRenderTarget(Renderer* renderer, int32_t surfaceID);
+static void d3d9SurfaceFree(Renderer* renderer, int32_t surfaceID);
 static void d3d9DrawSurface(Renderer* renderer, int32_t surfaceID, int32_t srcLeft, int32_t srcTop, int32_t srcWidth, int32_t srcHeight, float x, float y, float xscale, float yscale, float angleDeg, uint32_t color, float alpha);
 
 static void releaseTexturePage(D3D9Renderer* dr, uint32_t index) {
@@ -276,7 +284,7 @@ static void releaseTexturePage(D3D9Renderer* dr, uint32_t index) {
 }
 
 static void ensureTextureCacheRoom(D3D9Renderer* dr) {
-    const uint32_t maxLoadedPages = 12;
+    const uint32_t maxLoadedPages = 20;
     while (dr->loadedTexturePages >= maxLoadedPages) {
         uint32_t victim = UINT_MAX;
         uint32_t oldest = UINT_MAX;
@@ -325,6 +333,7 @@ static void ensureTexture(D3D9Renderer* dr, int32_t textureIndex) {
     if (dr->currentTextureIndex != textureIndex) {
         flushBatch(dr);
         dr->currentTextureIndex = textureIndex;
+        dr->pendingSurfaceSlot = -1;
     }
 }
 
@@ -476,6 +485,16 @@ static void d3d9Init(Renderer* renderer, DataWin* dataWin) {
 
     // Allocate CPU vertex staging buffer
     dr->vertexData = (uint8_t*)malloc(D3D9_MAX_QUADS * D3D9_VERTS_PER_QUAD * sizeof(SpriteVertex));
+
+    // Init surface_create slots
+    for (int i = 0; i < D3D9_MAX_SURFACES; i++) {
+        dr->surfaceSlots[i].texture = NULL;
+        dr->surfaceSlots[i].level   = NULL;
+        dr->surfaceSlots[i].w       = 0;
+        dr->surfaceSlots[i].h       = 0;
+        dr->surfaceSlots[i].inUse   = false;
+    }
+    dr->pendingSurfaceSlot = -1;
 
     // Compile shaders from source
     ID3DXBuffer* pCode = NULL;
@@ -1654,24 +1673,68 @@ static bool d3d9GpuGetBlendEnable(Renderer* renderer) {
 }
 static void d3d9GpuSetFog(Renderer* renderer, bool enable, uint32_t color) { (void)renderer; (void)enable; (void)color; }
 static int32_t d3d9CreateSurface(Renderer* renderer, int32_t width, int32_t height) {
-    (void)renderer;
-    static int logged = 0;
-    d3d9DiagLimited(&logged, 64, "D3D9: surface_create stub size=%dx%d", width, height);
-    return -1;
+    D3D9Renderer* dr = (D3D9Renderer*)renderer;
+    IDirect3DDevice9* dev = Dev(dr);
+
+    if (width <= 0 || height <= 0) {
+        Butterscotch_xdkDiagTrace("D3D9: surface_create invalid size %dx%d", width, height);
+        return -1;
+    }
+
+    int32_t slot = -1;
+    for (int32_t i = 0; i < D3D9_MAX_SURFACES; i++) {
+        if (!dr->surfaceSlots[i].inUse) { slot = i; break; }
+    }
+    if (slot < 0) {
+        Butterscotch_xdkDiagTrace("D3D9: surface_create exhausted slots (%d)", D3D9_MAX_SURFACES);
+        return -1;
+    }
+
+    flushBatch(dr);
+
+    IDirect3DTexture9* tex = NULL;
+    HRESULT hr = dev->CreateTexture(
+        (UINT)width, (UINT)height, 1,
+        D3DUSAGE_RENDERTARGET,
+        D3DFMT_A8R8G8B8,
+        D3DPOOL_DEFAULT,
+        &tex, NULL);
+    if (FAILED(hr) || !tex) {
+        Butterscotch_xdkDiagTrace("D3D9: surface_create CreateTexture %dx%d failed hr=0x%08X",
+                                  width, height, (unsigned)hr);
+        return -1;
+    }
+
+    IDirect3DSurface9* level = NULL;
+    hr = tex->GetSurfaceLevel(0, &level);
+    if (FAILED(hr) || !level) {
+        Butterscotch_xdkDiagTrace("D3D9: surface_create GetSurfaceLevel failed hr=0x%08X", (unsigned)hr);
+        tex->Release();
+        return -1;
+    }
+
+    dr->surfaceSlots[slot].texture = tex;
+    dr->surfaceSlots[slot].level   = level;
+    dr->surfaceSlots[slot].w       = width;
+    dr->surfaceSlots[slot].h       = height;
+    dr->surfaceSlots[slot].inUse   = true;
+
+    Butterscotch_xdkDiagTrace("D3D9: surface_create %dx%d -> %d", width, height, slot);
+    return slot;
 }
 
 static bool d3d9SurfaceExists(Renderer* renderer, int32_t surfaceID) {
-    (void)renderer;
-    static int logged = 0;
-    if (surfaceID != APPLICATION_SURFACE_ID)
-        d3d9DiagLimited(&logged, 64, "D3D9: surface_exists stub id=%d", surfaceID);
-    return surfaceID == APPLICATION_SURFACE_ID;
+    D3D9Renderer* dr = (D3D9Renderer*)renderer;
+    if (surfaceID == APPLICATION_SURFACE_ID) return true;
+    if (surfaceID < 0 || surfaceID >= D3D9_MAX_SURFACES) return false;
+    return dr->surfaceSlots[surfaceID].inUse;
 }
 
 static bool d3d9SetRenderTarget(Renderer* renderer, int32_t surfaceID) {
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     IDirect3DDevice9* dev = Dev(dr);
     static int logged = 0;
+
     if (surfaceID == APPLICATION_SURFACE_ID) {
         if (!dr->appSurfaceLevel) return false;
         flushBatch(dr);
@@ -1681,12 +1744,10 @@ static bool d3d9SetRenderTarget(Renderer* renderer, int32_t surfaceID) {
             return false;
         }
         D3DVIEWPORT9 vp;
-        vp.X = 0;
-        vp.Y = 0;
+        vp.X = 0; vp.Y = 0;
         vp.Width = (DWORD)dr->appSurfaceW;
         vp.Height = (DWORD)dr->appSurfaceH;
-        vp.MinZ = 0.0f;
-        vp.MaxZ = 1.0f;
+        vp.MinZ = 0.0f; vp.MaxZ = 1.0f;
         dev->SetViewport(&vp);
         dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
         dr->renderingToApplicationSurface = true;
@@ -1694,6 +1755,26 @@ static bool d3d9SetRenderTarget(Renderer* renderer, int32_t surfaceID) {
         setApplicationSurfaceTransform(dr);
         return true;
     }
+
+    if (surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES && dr->surfaceSlots[surfaceID].inUse) {
+        flushBatch(dr);
+        HRESULT hr = dev->SetRenderTarget(0, (IDirect3DSurface9*)dr->surfaceSlots[surfaceID].level);
+        if (FAILED(hr)) {
+            d3d9DiagLimited(&logged, 64, "D3D9: SetRenderTarget(surface %d) failed hr=0x%08X", surfaceID, (unsigned)hr);
+            return false;
+        }
+        D3DVIEWPORT9 vp;
+        vp.X = 0; vp.Y = 0;
+        vp.Width = (DWORD)dr->surfaceSlots[surfaceID].w;
+        vp.Height = (DWORD)dr->surfaceSlots[surfaceID].h;
+        vp.MinZ = 0.0f; vp.MaxZ = 1.0f;
+        dev->SetViewport(&vp);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        dr->renderingToApplicationSurface = false;
+        setGameTargetTransform(dr);
+        return true;
+    }
+
     d3d9DiagLimited(&logged, 64, "D3D9: surface_set_target unsupported id=%d", surfaceID);
     return false;
 }
@@ -1742,22 +1823,48 @@ static int32_t d3d9EnsureApplicationSurface(Renderer* renderer, int32_t width, i
 static float d3d9GetSurfaceWidth(Renderer* renderer, int32_t surfaceID) {
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     if (surfaceID == APPLICATION_SURFACE_ID) return (float)dr->appSurfaceW;
+    if (surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES && dr->surfaceSlots[surfaceID].inUse)
+        return (float)dr->surfaceSlots[surfaceID].w;
     return 0.0f;
 }
 static float d3d9GetSurfaceHeight(Renderer* renderer, int32_t surfaceID) {
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     if (surfaceID == APPLICATION_SURFACE_ID) return (float)dr->appSurfaceH;
+    if (surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES && dr->surfaceSlots[surfaceID].inUse)
+        return (float)dr->surfaceSlots[surfaceID].h;
     return 0.0f;
 }
 static void d3d9DrawSurface(Renderer* renderer, int32_t surfaceID, int32_t srcLeft, int32_t srcTop, int32_t srcWidth, int32_t srcHeight, float x, float y, float xscale, float yscale, float angleDeg, uint32_t color, float alpha) {
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
-    if (surfaceID != APPLICATION_SURFACE_ID || !dr->appSurfaceTexture) {
+    IDirect3DTexture9* srcTexture = NULL;
+    int32_t srcFullW = 0, srcFullH = 0, srcAllocW = 0, srcAllocH = 0;
+    bool isAppSurface = false;
+
+    if (surfaceID == APPLICATION_SURFACE_ID) {
+        if (!dr->appSurfaceTexture) {
+            static int logged = 0;
+            d3d9DiagLimited(&logged, 128, "D3D9: draw_surface unsupported id=%d (app surface missing)", surfaceID);
+            return;
+        }
+        isAppSurface = true;
+        srcTexture = (IDirect3DTexture9*)dr->appSurfaceTexture;
+        srcFullW = dr->appSurfaceW;
+        srcFullH = dr->appSurfaceH;
+        srcAllocW = dr->appSurfaceAllocW;
+        srcAllocH = dr->appSurfaceAllocH;
+    } else if (surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES && dr->surfaceSlots[surfaceID].inUse) {
+        srcTexture = (IDirect3DTexture9*)dr->surfaceSlots[surfaceID].texture;
+        srcFullW = dr->surfaceSlots[surfaceID].w;
+        srcFullH = dr->surfaceSlots[surfaceID].h;
+        srcAllocW = dr->surfaceSlots[surfaceID].w;
+        srcAllocH = dr->surfaceSlots[surfaceID].h;
+    } else {
         static int logged = 0;
         d3d9DiagLimited(&logged, 128, "D3D9: draw_surface unsupported id=%d src=%d,%d %dx%d", surfaceID, srcLeft, srcTop, srcWidth, srcHeight);
         return;
     }
 
-    if (dr->renderingToApplicationSurface) {
+    if (isAppSurface && dr->renderingToApplicationSurface) {
         static int switchLogged = 0;
         flushBatch(dr);
         resolveApplicationSurface(dr);
@@ -1776,22 +1883,23 @@ static void d3d9DrawSurface(Renderer* renderer, int32_t surfaceID, int32_t srcLe
         applyPointSampling(Dev(dr));
     }
 
-    resolveApplicationSurface(dr);
+    if (isAppSurface) resolveApplicationSurface(dr);
     if (srcWidth < 0 || srcHeight < 0) {
         srcLeft = 0;
         srcTop = 0;
-        srcWidth = dr->appSurfaceW;
-        srcHeight = dr->appSurfaceH;
+        srcWidth = srcFullW;
+        srcHeight = srcFullH;
     }
     if (srcWidth <= 0 || srcHeight <= 0) return;
 
     flushBatch(dr);
     IDirect3DDevice9* dev = Dev(dr);
-    dev->SetTexture(0, (IDirect3DBaseTexture9*)dr->appSurfaceTexture);
-    dr->currentTextureIndex = -2;
+    dev->SetTexture(0, (IDirect3DBaseTexture9*)srcTexture);
+    dr->currentTextureIndex = isAppSurface ? -2 : -3;
+    dr->pendingSurfaceSlot = isAppSurface ? -1 : surfaceID;
 
-    float texW = (float)dr->appSurfaceAllocW;
-    float texH = (float)dr->appSurfaceAllocH;
+    float texW = (float)srcAllocW;
+    float texH = (float)srcAllocH;
     float u0 = (float)srcLeft / texW;
     float v0 = (float)srcTop / texH;
     float u1 = (float)(srcLeft + srcWidth) / texW;
@@ -1878,6 +1986,7 @@ static void d3d9DrawSurface(Renderer* renderer, int32_t surfaceID, int32_t srcLe
 }
 static void d3d9SurfaceResize(Renderer* renderer, int32_t surfaceID, int32_t width, int32_t height) {
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
+
     if (surfaceID == APPLICATION_SURFACE_ID || (renderer->runner && surfaceID == renderer->runner->applicationSurfaceId)) {
         Butterscotch_xdkDiagTrace("D3D9: application_surface resize requested %dx%d old=%dx%d room=%d",
                                   width, height, dr->appSurfaceW, dr->appSurfaceH,
@@ -1885,9 +1994,38 @@ static void d3d9SurfaceResize(Renderer* renderer, int32_t surfaceID, int32_t wid
         if (width > 0 && height > 0 && (width != dr->appSurfaceW || height != dr->appSurfaceH)) {
             releaseApplicationSurface(dr);
         }
+        return;
+    }
+
+    if (surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES && dr->surfaceSlots[surfaceID].inUse) {
+        if (width > 0 && height > 0 &&
+            (width != dr->surfaceSlots[surfaceID].w || height != dr->surfaceSlots[surfaceID].h)) {
+            d3d9SurfaceFree(renderer, surfaceID);
+            d3d9CreateSurface(renderer, width, height);
+        }
     }
 }
-static void d3d9SurfaceFree(Renderer* renderer, int32_t surfaceID) { (void)renderer; (void)surfaceID; }
+static void d3d9SurfaceFree(Renderer* renderer, int32_t surfaceID) {
+    D3D9Renderer* dr = (D3D9Renderer*)renderer;
+    if (surfaceID < 0 || surfaceID >= D3D9_MAX_SURFACES) return;
+    if (!dr->surfaceSlots[surfaceID].inUse) return;
+
+    flushBatch(dr);
+
+    if (dr->surfaceSlots[surfaceID].level) {
+        ((IDirect3DSurface9*)dr->surfaceSlots[surfaceID].level)->Release();
+        dr->surfaceSlots[surfaceID].level = NULL;
+    }
+    if (dr->surfaceSlots[surfaceID].texture) {
+        ((IDirect3DTexture9*)dr->surfaceSlots[surfaceID].texture)->Release();
+        dr->surfaceSlots[surfaceID].texture = NULL;
+    }
+    dr->surfaceSlots[surfaceID].w = 0;
+    dr->surfaceSlots[surfaceID].h = 0;
+    dr->surfaceSlots[surfaceID].inUse = false;
+
+    Butterscotch_xdkDiagTrace("D3D9: surface_free slot=%d", surfaceID);
+}
 static void d3d9SurfaceCopy(Renderer* renderer, int32_t destSurfaceID, int32_t destX, int32_t destY, int32_t srcSurfaceID, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, bool part) { (void)renderer; (void)destSurfaceID; (void)destX; (void)destY; (void)srcSurfaceID; (void)srcX; (void)srcY; (void)srcW; (void)srcH; (void)part; }
 static bool d3d9SurfaceGetPixels(Renderer* renderer, int32_t surfaceID, uint8_t* outRGBA) { (void)renderer; (void)surfaceID; (void)outRGBA; return false; }
 static void d3d9DrawTiledPart(Renderer* renderer, int32_t tpagIndex, int32_t srcX, int32_t srcY, int32_t srcW, int32_t srcH, float dstX, float dstY, float dstW, float dstH, uint32_t color, float alpha) {

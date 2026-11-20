@@ -2058,6 +2058,22 @@ static void handleCall(VMContext* ctx, uint32_t instr, const uint8_t* extraData)
     int32_t argCount = instr & 0xFFFF;
     uint32_t funcIndex = resolveFuncOperand(extraData);
     require(ctx->dataWin->func.functionCount > funcIndex);
+    // GMS 2.3+ try/catch pseudo-functions. Intercept before funcCallCache /
+    // builtinMap lookup so this is robust against registration timing.
+    {
+        const char* _earlyName = ctx->dataWin->func.functions[funcIndex].name;
+        if (_earlyName != nullptr &&
+            (strcmp(_earlyName, "@@try_hook@@") == 0 ||
+             strcmp(_earlyName, "@@try_unhook@@") == 0)) {
+            for (int32_t _i = 0; _i < argCount; _i++) {
+                RValue _v = stackPop(ctx);
+                RValue_free(&_v);
+            }
+            stackPush(ctx, RValue_makeReal(0.0));
+            return;
+        }
+    }
+
 
     // Pop arguments from stack (args pushed right-to-left, so first arg is on top)
     // Use stack-allocated buffer for small arg counts (GMS 1.4 supports up to 16 arguments)
