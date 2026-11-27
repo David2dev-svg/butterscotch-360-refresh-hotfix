@@ -14,6 +14,11 @@
 #include "d3d9_renderer.h"
 #include "runner.h"
 
+// A application_surface precisa de um id próprio: -1 é "surface inválida" no GameMaker
+// (surface_exists(-1) deve ser falso). O GL já usa um id real; aqui trocamos a constante.
+#undef APPLICATION_SURFACE_ID
+#define APPLICATION_SURFACE_ID (1000000)
+
 #include "../image/image_decoder.h"
 extern "C" unsigned long __cdecl DbgPrint(const char* format, ...);
 extern "C" void Butterscotch_xdkDiagTrace(const char* fmt, ...);
@@ -234,8 +239,174 @@ static inline void bgrToFloatColor(uint32_t bgr, float alpha, float* outR, float
 
 // ===[ Batch Flush ]===
 
+static bool gSeqOn = false;
+static int gSeqCount = 0;
+
+// ===[ Surfaces maiores que a EDRAM: grava os desenhos e repete em faixas ]===
+struct RecBatch {
+    int32_t kind;          // 0 = quads, 1 = clear
+    int32_t quads;
+    size_t offset;
+    IDirect3DBaseTexture9* tex;
+    DWORD blendEnable, srcBlend, destBlend, blendOp;
+    uint32_t clearColor;
+};
+static bool gRecActive = false;
+static bool gRecMaterialized = false;
+static int32_t gRecSlot = -1;
+static uint8_t* gRecVerts = NULL;
+static size_t gRecVertBytes = 0, gRecVertCap = 0;
+static RecBatch* gRecBatches = NULL;
+static int32_t gRecBatchCount = 0, gRecBatchCap = 0;
+static bool gRecOverflowLogged = false;
+
+static void recReset() {
+    for (int32_t i = 0; i < gRecBatchCount; i++) {
+        if (gRecBatches[i].tex) gRecBatches[i].tex->Release();
+    }
+    free(gRecBatches);
+    free(gRecVerts);
+    gRecBatches = NULL;
+    gRecVerts = NULL;
+    gRecBatchCount = 0;
+    gRecBatchCap = 0;
+    gRecVertBytes = 0;
+    gRecVertCap = 0;
+    gRecActive = false;
+    gRecMaterialized = false;
+    gRecSlot = -1;
+    gRecOverflowLogged = false;
+}
+
+static RecBatch* recNewBatch() {
+    if (gRecBatchCount >= gRecBatchCap) {
+        int32_t ncap = gRecBatchCap ? gRecBatchCap * 2 : 64;
+        RecBatch* nb = (RecBatch*)realloc(gRecBatches, sizeof(RecBatch) * (size_t)ncap);
+        if (!nb) return NULL;
+        gRecBatches = nb;
+        gRecBatchCap = ncap;
+    }
+    RecBatch* b = &gRecBatches[gRecBatchCount++];
+    memset(b, 0, sizeof(*b));
+    return b;
+}
+
+static void recBegin(int32_t slot) {
+    if (gRecSlot != slot) {
+        recReset();
+        gRecSlot = slot;
+    }
+    gRecActive = true;
+    gRecMaterialized = false;
+}
+
+static void recordClear(uint32_t argb) {
+    RecBatch* b = recNewBatch();
+    if (!b) return;
+    b->kind = 1;
+    b->clearColor = argb;
+    gRecMaterialized = false;
+}
+
+static void recordCurrentBatch(D3D9Renderer* dr) {
+    const size_t kRecMaxBytes = 12u * 1024u * 1024u;
+    size_t bytes = (size_t)dr->quadCount * D3D9_VERTS_PER_QUAD * sizeof(SpriteVertex);
+    if (gRecVertBytes + bytes > kRecMaxBytes) {
+        if (!gRecOverflowLogged) {
+            gRecOverflowLogged = true;
+            Butterscotch_xdkDiagTrace("D3D9: gravacao da surface excedeu o limite, descartando desenhos");
+        }
+        return;
+    }
+    if (gRecVertBytes + bytes > gRecVertCap) {
+        size_t ncap = gRecVertCap ? gRecVertCap * 2 : (size_t)(1024 * 1024);
+        while (ncap < gRecVertBytes + bytes) ncap *= 2;
+        uint8_t* nv = (uint8_t*)realloc(gRecVerts, ncap);
+        if (!nv) return;
+        gRecVerts = nv;
+        gRecVertCap = ncap;
+    }
+    RecBatch* b = recNewBatch();
+    if (!b) return;
+    b->kind = 0;
+    b->quads = dr->quadCount;
+    b->offset = gRecVertBytes;
+    memcpy(gRecVerts + gRecVertBytes, dr->vertexData, bytes);
+    gRecVertBytes += bytes;
+
+    IDirect3DBaseTexture9* t = NULL;
+    if (dr->currentTextureIndex >= 0 && (uint32_t)dr->currentTextureIndex < dr->textureCount) {
+        t = (IDirect3DBaseTexture9*)dr->textures[dr->currentTextureIndex];
+    } else if (dr->currentTextureIndex == -2 && dr->appSurfaceTexture) {
+        t = (IDirect3DBaseTexture9*)dr->appSurfaceTexture;
+    } else if (dr->currentTextureIndex == -3
+               && dr->pendingSurfaceSlot >= 0
+               && dr->pendingSurfaceSlot < D3D9_MAX_SURFACES
+               && dr->surfaceSlots[dr->pendingSurfaceSlot].inUse) {
+        t = (IDirect3DBaseTexture9*)dr->surfaceSlots[dr->pendingSurfaceSlot].texture;
+    } else {
+        t = (IDirect3DBaseTexture9*)dr->whiteTexture;
+    }
+    if (t) t->AddRef();
+    b->tex = t;
+
+    IDirect3DDevice9* dev = Dev(dr);
+    dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &b->blendEnable);
+    dev->GetRenderState(D3DRS_SRCBLEND, &b->srcBlend);
+    dev->GetRenderState(D3DRS_DESTBLEND, &b->destBlend);
+    dev->GetRenderState(D3DRS_BLENDOP, &b->blendOp);
+    gRecMaterialized = false;
+}
+
+static void flushBatchReal(D3D9Renderer* dr);
+static bool gFlatDebug = false;
+
+// DIAGNOSTICO: na room 78, desenha cada página de textura como bloco de cor sólida
 static void flushBatch(D3D9Renderer* dr) {
+    if (gFlatDebug && dr->quadCount > 0 && dr->currentTextureIndex >= 0 && !gRecActive) {
+        float cr = 0.6f, cg = 0.3f, cb = 0.9f;
+        switch (dr->currentTextureIndex) {
+            case 15: cr = 1.0f; cg = 0.0f; cb = 0.0f; break;   // vermelho
+            case 5:  cr = 0.0f; cg = 1.0f; cb = 0.0f; break;   // verde
+            case 7:  cr = 0.0f; cg = 0.0f; cb = 1.0f; break;   // azul
+            case 6:  cr = 1.0f; cg = 1.0f; cb = 0.0f; break;   // amarelo
+            case 19: cr = 1.0f; cg = 0.0f; cb = 1.0f; break;   // magenta
+            case 16: cr = 0.0f; cg = 1.0f; cb = 1.0f; break;   // ciano
+            case 18: cr = 1.0f; cg = 0.5f; cb = 0.0f; break;   // laranja
+            case 25: cr = 1.0f; cg = 1.0f; cb = 1.0f; break;   // branco
+            default: break;
+        }
+        SpriteVertex* sv = (SpriteVertex*)dr->vertexData;
+        int nv = dr->quadCount * D3D9_VERTS_PER_QUAD;
+        for (int i = 0; i < nv; i++) { sv[i].r = cr; sv[i].g = cg; sv[i].b = cb; sv[i].a = 0.6f; }
+        int32_t saved = dr->currentTextureIndex;
+        dr->currentTextureIndex = -1;
+        flushBatchReal(dr);
+        dr->currentTextureIndex = saved;
+        return;
+    }
+    flushBatchReal(dr);
+}
+
+static void flushBatchReal(D3D9Renderer* dr) {
     if (dr->quadCount == 0) return;
+    if (gRecActive) { recordCurrentBatch(dr); dr->quadCount = 0; return; }
+    if (gSeqOn && gSeqCount < 160) {
+        gSeqCount++;
+        const SpriteVertex* sv = (const SpriteVertex*)dr->vertexData;
+        int last = dr->quadCount * D3D9_VERTS_PER_QUAD - 1;
+        DWORD bEn = 0, bS = 0, bD = 0, bOp = 0, cw = 0;
+        Dev(dr)->GetRenderState(D3DRS_ALPHABLENDENABLE, &bEn);
+        Dev(dr)->GetRenderState(D3DRS_SRCBLEND, &bS);
+        Dev(dr)->GetRenderState(D3DRS_DESTBLEND, &bD);
+        Dev(dr)->GetRenderState(D3DRS_BLENDOP, &bOp);
+        Dev(dr)->GetRenderState(D3DRS_COLORWRITEENABLE, &cw);
+        Butterscotch_xdkDiagTrace("SEQ flush #%d tex=%d quads=%d first=%.0f,%.0f last=%.0f,%.0f col0=%.2f,%.2f,%.2f,%.2f blend=%u src=%u dst=%u op=%u cw=%u",
+            gSeqCount, (int)dr->currentTextureIndex, (int)dr->quadCount,
+            (double)sv[0].x, (double)sv[0].y, (double)sv[last].x, (double)sv[last].y,
+            (double)sv[0].r, (double)sv[0].g, (double)sv[0].b, (double)sv[0].a,
+            (unsigned)bEn, (unsigned)bS, (unsigned)bD, (unsigned)bOp, (unsigned)cw);
+    }
 
     IDirect3DDevice9* dev = Dev(dr);
 
@@ -302,6 +473,43 @@ static void ensureTextureCacheRoom(D3D9Renderer* dr) {
     }
 }
 
+static uint32_t gTexFailFrame[512];
+
+static bool evictOldestPage(D3D9Renderer* dr, uint32_t keep) {
+    uint32_t victim = UINT_MAX;
+    uint32_t oldest = UINT_MAX;
+    for (uint32_t i = 0; i < dr->originalTexturePageCount && i < dr->textureCount; i++) {
+        if (!dr->textures[i] || i == keep) continue;
+        if ((int32_t)i == dr->currentTextureIndex) continue;
+        uint32_t age = dr->textureLastUsedFrame ? dr->textureLastUsedFrame[i] : 0;
+        if (age < oldest) { oldest = age; victim = i; }
+    }
+    if (victim == UINT_MAX) return false;
+    releaseTexturePage(dr, victim);
+    return true;
+}
+
+// Despeja páginas antigas até haver RAM livre para decodificar a nova (uma vez só)
+static void ensureMemoryForPage(D3D9Renderer* dr, uint32_t textureIndex, const uint8_t* blob, size_t blobSize) {
+    if (!blob || blobSize < 24) return;
+    uint32_t w = 2048, h = 2048;   // formato desconhecido: assume uma página típica
+    if (blob[0] == 0x89 && blob[1] == 'P' && blob[2] == 'N' && blob[3] == 'G') {
+        w = ((uint32_t)blob[16] << 24) | ((uint32_t)blob[17] << 16) | ((uint32_t)blob[18] << 8) | blob[19];
+        h = ((uint32_t)blob[20] << 24) | ((uint32_t)blob[21] << 16) | ((uint32_t)blob[22] << 8) | blob[23];
+    }
+    if (w == 0 || h == 0 || w > 8192 || h > 8192) return;
+    uint64_t needBytes = (uint64_t)w * h * 8 + (4ull * 1024 * 1024); // decode temporário + textura + folga
+    for (int i = 0; i < 64; i++) {
+        MEMORYSTATUS ms;
+        ms.dwLength = sizeof(ms);
+        GlobalMemoryStatus(&ms);
+        if ((uint64_t)ms.dwAvailPhys >= needBytes) return;
+        Butterscotch_xdkDiagTrace("D3D9: pagina %u (%ux%u) precisa de %u MB, livre %u MB: despejando",
+                                  textureIndex, w, h, (unsigned)(needBytes >> 20), (unsigned)(ms.dwAvailPhys >> 20));
+        if (!evictOldestPage(dr, textureIndex)) return;
+    }
+}
+
 static bool ensureTexturePageLoaded(D3D9Renderer* dr, uint32_t textureIndex) {
     if (!dr || textureIndex >= dr->textureCount) return false;
     if (dr->textures[textureIndex]) {
@@ -311,9 +519,12 @@ static bool ensureTexturePageLoaded(D3D9Renderer* dr, uint32_t textureIndex) {
 
     DataWin* dw = dr->base.dataWin;
     if (!dw || textureIndex >= dw->txtr.count) return false;
+    if (textureIndex < 512 && gTexFailFrame[textureIndex] != 0 &&
+        (uint32_t)(dr->frameCounter + 1) - gTexFailFrame[textureIndex] < 90) return false;
 
     Texture* txtr = &dw->txtr.textures[textureIndex];
     ensureTextureCacheRoom(dr);
+    ensureMemoryForPage(dr, textureIndex, txtr->blobData, (size_t)txtr->blobSize);
 
     bool ok = false;
     if (txtr->blobData && txtr->blobSize > 0) {
@@ -322,6 +533,7 @@ static bool ensureTexturePageLoaded(D3D9Renderer* dr, uint32_t textureIndex) {
         ok = loadExternalTexturePage(dr, textureIndex);
     }
 
+    if (!ok && textureIndex < 512) gTexFailFrame[textureIndex] = (uint32_t)dr->frameCounter + 1;
     if (ok) {
         dr->loadedTexturePages++;
         if (dr->textureLastUsedFrame) dr->textureLastUsedFrame[textureIndex] = dr->frameCounter;
@@ -580,7 +792,10 @@ static void d3d9Destroy(Renderer* renderer) {
     free(dr);
 }
 
+static DWORD gDiagFrameStart = 0;
+
 static void d3d9BeginFrame(Renderer* renderer, int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH) {
+    gDiagFrameStart = GetTickCount();
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     IDirect3DDevice9* dev = Dev(dr);
 
@@ -650,8 +865,14 @@ static void d3d9BeginFrame(Renderer* renderer, int32_t gameW, int32_t gameH, int
 static void d3d9EndFrame(Renderer* renderer) {
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     flushBatch(dr);
+    DWORD tEnd0 = GetTickCount();
     Dev(dr)->EndScene();
     Dev(dr)->Present(NULL, NULL, NULL, NULL);
+    DWORD tEnd1 = GetTickCount();
+    if (tEnd1 - gDiagFrameStart > 500) {
+        Butterscotch_xdkDiagTrace("D3D9: FRAME LENTO begin->end=%u ms (present=%u ms)",
+                                  (unsigned)(tEnd1 - gDiagFrameStart), (unsigned)(tEnd1 - tEnd0));
+    }
 }
 
 static void d3d9EndFrameInit(Renderer* renderer) {
@@ -675,11 +896,51 @@ static void d3d9EndFrameEnd(Renderer* renderer) {
     d3d9EndFrame(renderer);
 }
 
+static bool gInWorldView = false;
+static bool gAppPushed = false;
+static float gAppSv[6];
+static D3DVIEWPORT9 gAppVp;
+static DWORD gAppScissor = FALSE;
+static RECT gAppScissorRect;
+
 static void d3d9BeginView(Renderer* renderer, int32_t viewX, int32_t viewY, int32_t viewW, int32_t viewH,
                            int32_t portX, int32_t portY, int32_t portW, int32_t portH, float viewAngle) {
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     IDirect3DDevice9* dev = Dev(dr);
     (void)viewAngle; // TODO: support rotated views
+    gInWorldView = true;
+    gAppPushed = false;
+    {
+        static uint32_t seqCalls = 0;
+        static int seqFrames = 0;
+        seqCalls++;
+        gSeqOn = false;
+        gFlatDebug = false;
+        if (renderer->runner && renderer->runner->currentRoomIndex == 79 && (seqCalls % 60) == 1 && seqFrames < 0) {
+            seqFrames++;
+            gSeqOn = true;
+            gSeqCount = 0;
+            Butterscotch_xdkDiagTrace("SEQ --- frame de diagnostico #%d view=%d,%d", seqFrames, (int)viewX, (int)viewY);
+        }
+    }
+    {
+        static int32_t lastSize[4] = {-1, -1, -1, -1};
+        static uint32_t viewCalls = 0;
+        static int viewLogs = 0;
+        viewCalls++;
+        bool sizeChanged = (lastSize[0] != viewW || lastSize[1] != viewH || lastSize[2] != portW || lastSize[3] != portH);
+        if ((sizeChanged || (viewCalls % 60) == 0) && viewLogs < 0) {
+            viewLogs++;
+            lastSize[0] = viewW; lastSize[1] = viewH; lastSize[2] = portW; lastSize[3] = portH;
+            Butterscotch_xdkDiagTrace("D3D9: VIEW room=%d view=%d,%d %dx%d port=%d,%d %dx%d toApp=%d app=%dx%d game=%dx%d screen=%dx%d",
+                renderer->runner ? (int)renderer->runner->currentRoomIndex : -1,
+                (int)viewX, (int)viewY, (int)viewW, (int)viewH,
+                (int)portX, (int)portY, (int)portW, (int)portH,
+                dr->renderingToApplicationSurface ? 1 : 0,
+                (int)dr->appSurfaceW, (int)dr->appSurfaceH,
+                (int)dr->gameW, (int)dr->gameH, (int)dr->screenW, (int)dr->screenH);
+        }
+    }
 
     float targetScaleX = dr->renderingToApplicationSurface ? 1.0f : dr->renderScale;
     float targetScaleY = dr->renderingToApplicationSurface ? 1.0f : dr->renderScale;
@@ -738,6 +999,7 @@ static void d3d9BeginView(Renderer* renderer, int32_t viewX, int32_t viewY, int3
 static void d3d9EndView(Renderer* renderer) {
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     flushBatch(dr);
+    gInWorldView = false;
     Dev(dr)->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 }
 
@@ -1348,6 +1610,8 @@ static void d3d9ClearScreen(Renderer* renderer, uint32_t color, float alpha) {
     uint8_t g = (uint8_t)((color >> 8) & 0xFF);
     uint8_t b = (uint8_t)((color >> 16) & 0xFF);
     uint8_t a = (uint8_t)(alpha * 255.0f);
+    if (gRecActive) { recordClear((uint32_t)D3DCOLOR_ARGB(a, r, g, b)); return; }
+    if (gSeqOn) Butterscotch_xdkDiagTrace("SEQ clear color=%02X%02X%02X alpha=%d", (unsigned)r, (unsigned)g, (unsigned)b, (int)a);
     Dev(dr)->Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_ARGB(a, r, g, b), 1.0f, 0);
 }
 
@@ -1459,39 +1723,256 @@ static uint32_t dynFindOrAllocTpagSlot(DataWin* dw, uint32_t originalTpagCount) 
     return newIndex;
 }
 
+static HRESULT createRenderTargetAliased(IDirect3DDevice9* dev, UINT w, UINT h, IDirect3DSurface9** out) {
+    D3DSURFACE_PARAMETERS sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.Base = 0;                 // todos os RTs de surface compartilham o mesmo trecho da EDRAM
+    return dev->CreateRenderTarget(w, h, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, out, &sp);
+}
+
+static bool slotNeedsTiling(D3D9Renderer* dr, int32_t slot);
+static void reloadAppSurfaceFromTexture(Renderer* renderer, D3D9Renderer* dr);
+
+// Repete os desenhos gravados em faixas de 384 linhas (RT pequeno, sem depth) e resolve cada
+// faixa na posição certa da textura de destino.
+static bool recReplayToTexture(D3D9Renderer* dr, IDirect3DBaseTexture9* dest, int32_t destW, int32_t destH) {
+    if (!dest || destW <= 0 || destH <= 0) return false;
+    IDirect3DDevice9* dev = Dev(dr);
+    DWORD t0 = GetTickCount();
+    int32_t stripH = 384;
+    int32_t allocW = (destW + 7) & ~7;
+    IDirect3DSurface9* strip = NULL;
+    HRESULT hr = E_FAIL;
+    const int32_t tryH[6] = {384, 256, 192, 128, 64, 32};
+    for (int ti = 0; ti < 6 && !strip; ti++) {
+        stripH = tryH[ti];
+        hr = createRenderTargetAliased(dev, (UINT)allocW, (UINT)stripH, &strip);
+        if (FAILED(hr) || !strip) {
+            Butterscotch_xdkDiagTrace("D3D9: replay: CreateRenderTarget %dx%d falhou hr=0x%08X", allocW, stripH, (unsigned)hr);
+            strip = NULL;
+        }
+    }
+    if (!strip) return false;
+
+    bool wasRec = gRecActive;
+    gRecActive = false;
+    flushBatch(dr);
+
+    IDirect3DSurface9* prevRT = NULL;
+    IDirect3DSurface9* prevDS = NULL;
+    dev->GetRenderTarget(0, &prevRT);
+    dev->GetDepthStencilSurface(&prevDS);
+    D3DVIEWPORT9 oldVp;
+    dev->GetViewport(&oldVp);
+    DWORD oldScissor = FALSE, oB = TRUE, oS = D3DBLEND_SRCALPHA, oD = D3DBLEND_INVSRCALPHA, oOp = D3DBLENDOP_ADD;
+    dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &oldScissor);
+    dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &oB);
+    dev->GetRenderState(D3DRS_SRCBLEND, &oS);
+    dev->GetRenderState(D3DRS_DESTBLEND, &oD);
+    dev->GetRenderState(D3DRS_BLENDOP, &oOp);
+
+    // a EDRAM vai ser sobrescrita: se o app surface está nela, salva antes
+    bool appSaved = false;
+    if (dr->appSurfaceLevel && dr->appSurfaceTexture && prevRT == (IDirect3DSurface9*)dr->appSurfaceLevel) {
+        dr->appSurfaceResolved = false;
+        resolveApplicationSurface(dr);
+        appSaved = true;
+    }
+
+    int32_t maxQuads = 1;
+    for (int32_t i = 0; i < gRecBatchCount; i++) {
+        if (gRecBatches[i].kind == 0 && gRecBatches[i].quads > maxQuads) maxQuads = gRecBatches[i].quads;
+    }
+    SpriteVertex* tmp = (SpriteVertex*)malloc((size_t)maxQuads * D3D9_VERTS_PER_QUAD * sizeof(SpriteVertex));
+
+    dev->SetRenderTarget(0, strip);
+    dev->SetDepthStencilSurface(NULL);
+    D3DVIEWPORT9 vp;
+    vp.X = 0; vp.Y = 0;
+    vp.Width = (DWORD)destW;
+    vp.Height = (DWORD)stripH;
+    vp.MinZ = 0.0f; vp.MaxZ = 1.0f;
+    dev->SetViewport(&vp);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+
+    int32_t strips = 0;
+    for (int32_t y0 = 0; y0 < destH; y0 += stripH) {
+        strips++;
+        dev->Clear(0, NULL, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0);
+        for (int32_t bi = 0; bi < gRecBatchCount; bi++) {
+            RecBatch* b = &gRecBatches[bi];
+            if (b->kind == 1) {
+                dev->Clear(0, NULL, D3DCLEAR_TARGET, b->clearColor, 1.0f, 0);
+                continue;
+            }
+            if (!tmp) continue;
+            const SpriteVertex* src = (const SpriteVertex*)(gRecVerts + b->offset);
+            int32_t outQ = 0;
+            for (int32_t q = 0; q < b->quads; q++) {
+                const SpriteVertex* qv = src + q * D3D9_VERTS_PER_QUAD;
+                float minY = qv[0].y, maxY = qv[0].y;
+                for (int32_t k = 1; k < D3D9_VERTS_PER_QUAD; k++) {
+                    if (qv[k].y < minY) minY = qv[k].y;
+                    if (qv[k].y > maxY) maxY = qv[k].y;
+                }
+                if (maxY <= (float)y0 || minY >= (float)(y0 + stripH)) continue;
+                SpriteVertex* dst = tmp + outQ * D3D9_VERTS_PER_QUAD;
+                for (int32_t k = 0; k < D3D9_VERTS_PER_QUAD; k++) {
+                    dst[k] = qv[k];
+                    dst[k].y -= (float)y0;
+                }
+                outQ++;
+            }
+            if (outQ == 0) continue;
+            dev->SetTexture(0, b->tex);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, b->blendEnable);
+            dev->SetRenderState(D3DRS_SRCBLEND, b->srcBlend);
+            dev->SetRenderState(D3DRS_DESTBLEND, b->destBlend);
+            dev->SetRenderState(D3DRS_BLENDOP, b->blendOp);
+            dev->DrawPrimitiveUP(D3DPT_QUADLIST, (UINT)outQ, tmp, sizeof(SpriteVertex));
+        }
+        int32_t rowsHere = destH - y0;
+        if (rowsHere > stripH) rowsHere = stripH;
+        D3DRECT r;
+        r.x1 = 0; r.y1 = 0; r.x2 = destW; r.y2 = rowsHere;
+        D3DPOINT pt;
+        pt.x = 0; pt.y = (DWORD)y0;
+        dev->Resolve(D3DRESOLVE_RENDERTARGET0, &r, dest, &pt, 0, 0, NULL, 1.0f, 0, NULL);
+    }
+
+    free(tmp);
+    dev->SetRenderTarget(0, prevRT);
+    dev->SetDepthStencilSurface(prevDS);
+    dev->SetViewport(&oldVp);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, oldScissor);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, oB);
+    dev->SetRenderState(D3DRS_SRCBLEND, oS);
+    dev->SetRenderState(D3DRS_DESTBLEND, oD);
+    dev->SetRenderState(D3DRS_BLENDOP, oOp);
+    if (prevRT) prevRT->Release();
+    if (prevDS) prevDS->Release();
+    strip->Release();
+
+    if (appSaved) {
+        bool f = dr->renderingToApplicationSurface;
+        reloadAppSurfaceFromTexture((Renderer*)dr, dr);
+        dr->renderingToApplicationSurface = f;
+    }
+    gRecActive = wasRec;
+    Butterscotch_xdkDiagTrace("D3D9: replay destino=%dx%d faixas=%d lotes=%d em %u ms",
+                              destW, destH, strips, gRecBatchCount, (unsigned)(GetTickCount() - t0));
+    return true;
+}
+
+// draw_surface numa surface gigante: materializa na textura do slot (uma vez)
+static void recMaterializeSlot(D3D9Renderer* dr, int32_t slot) {
+    if (gRecSlot != slot || gRecMaterialized) return;
+    if (slot < 0 || slot >= D3D9_MAX_SURFACES || !dr->surfaceSlots[slot].inUse) return;
+    int32_t aw = (dr->surfaceSlots[slot].w + 7) & ~7;
+    int32_t ah = (dr->surfaceSlots[slot].h + 7) & ~7;
+    if (recReplayToTexture(dr, (IDirect3DBaseTexture9*)dr->surfaceSlots[slot].texture, aw, ah)) {
+        gRecMaterialized = true;
+    }
+}
+
+static int32_t gTilingSlot = -1;
+static bool gSlotHasContent[D3D9_MAX_SURFACES];
+static bool gSlotForceRec[D3D9_MAX_SURFACES];
+static bool gAppSavedForSlot = false;
+static void resolveSurfaceSlot(D3D9Renderer* dr, int32_t slot);
+
 static int32_t d3d9CreateSpriteFromSurface(Renderer* renderer, int32_t surfaceID, int32_t x, int32_t y,
                                             int32_t w, int32_t h, bool removeback,
                                             bool smooth, int32_t xorig, int32_t yorig) {
-    (void)removeback; (void)smooth;
+    (void)smooth;
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
+    IDirect3DDevice9* dev = Dev(dr);
     DataWin* dw = renderer->dataWin;
     static int logged = 0;
-    if (surfaceID != APPLICATION_SURFACE_ID || !dr->appSurfaceLevel || !dw || w <= 0 || h <= 0 || x < 0 || y < 0) {
+
+    // Origem: application_surface ou slot de surface_create
+    void* srcLevel = NULL;
+    int32_t srcW = 0, srcH = 0, srcAllocW = 0, srcAllocH = 0;
+    bool isSlot = false;
+    bool oversized = false;
+
+    if (surfaceID == APPLICATION_SURFACE_ID && dr->appSurfaceLevel) {
+        srcLevel = dr->appSurfaceLevel;
+        srcW = dr->appSurfaceW;           srcH = dr->appSurfaceH;
+        srcAllocW = dr->appSurfaceAllocW; srcAllocH = dr->appSurfaceAllocH;
+    } else if (surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES && dr->surfaceSlots[surfaceID].inUse) {
+        srcLevel = dr->surfaceSlots[surfaceID].level;
+        srcW = dr->surfaceSlots[surfaceID].w;
+        srcH = dr->surfaceSlots[surfaceID].h;
+        srcAllocW = (srcW + 7) & ~7;
+        srcAllocH = (srcH + 7) & ~7;
+        isSlot = true;
+        if (slotNeedsTiling(dr, surfaceID)) {
+            srcLevel = dr->surfaceSlots[surfaceID].texture;
+            oversized = true;
+        }
+    }
+
+    if (!srcLevel || !dw || w <= 0 || h <= 0 || x < 0 || y < 0) {
         d3d9DiagLimited(&logged, 64, "D3D9: sprite_create_from_surface unsupported surface=%d rect=%d,%d %dx%d",
                         surfaceID, x, y, w, h);
         return -1;
     }
-    if (x + w > dr->appSurfaceW) w = dr->appSurfaceW - x;
-    if (y + h > dr->appSurfaceH) h = dr->appSurfaceH - y;
+    if (removeback) {
+        static int rbLogged = 0;
+        d3d9DiagLimited(&rbLogged, 16, "D3D9: sprite_create_from_surface removeback not supported yet (surface=%d)", surfaceID);
+    }
+    if (x + w > srcW) w = srcW - x;
+    if (y + h > srcH) h = srcH - y;
     if (w <= 0 || h <= 0) return -1;
 
     int32_t rw = (x + w + 31) & ~31;
     int32_t rh = (y + h + 31) & ~31;
-    if (rw > dr->appSurfaceAllocW) rw = dr->appSurfaceAllocW;
-    if (rh > dr->appSurfaceAllocH) rh = dr->appSurfaceAllocH;
+    if (rw > srcAllocW) rw = srcAllocW;
+    if (rh > srcAllocH) rh = srcAllocH;
 
     flushBatch(dr);
 
     int32_t page = dynAcquirePage(dr, rw, rh);
     if (page < 0) return -1;
 
+    if (oversized) {
+        bool okr = (gRecSlot == surfaceID) &&
+                   recReplayToTexture(dr, (IDirect3DBaseTexture9*)dr->textures[page], rw, rh);
+        if (!okr) {
+            dynEnsureCap(dr);
+            if ((uint32_t)page < gDynFreeCap) gDynFree[page] = 1;
+            d3d9DiagLimited(&logged, 64, "D3D9: sprite_create_from_surface em surface gigante falhou (surface=%d)", surfaceID);
+            return -1;
+        }
+    } else {
+    // O Resolve copia o render target atual (RT0): troca temporariamente se preciso
+    IDirect3DSurface9* prevRT = NULL;
+    D3DVIEWPORT9 prevVp;
+    bool swapped = false;
+    if (isSlot) {
+        dev->GetRenderTarget(0, &prevRT);
+        if (prevRT != (IDirect3DSurface9*)srcLevel) {
+            dev->GetViewport(&prevVp);
+            dev->SetRenderTarget(0, (IDirect3DSurface9*)srcLevel);
+            swapped = true;
+        }
+    }
+
     D3DRECT rect;
     rect.x1 = 0;
     rect.y1 = 0;
     rect.x2 = rw;
     rect.y2 = rh;
-    Dev(dr)->Resolve(D3DRESOLVE_RENDERTARGET0, &rect, (IDirect3DBaseTexture9*)dr->textures[page],
-                     NULL, 0, 0, NULL, 1.0f, 0, NULL);
+    dev->Resolve(D3DRESOLVE_RENDERTARGET0, &rect, (IDirect3DBaseTexture9*)dr->textures[page],
+                 NULL, 0, 0, NULL, 1.0f, 0, NULL);
+
+    if (swapped && prevRT) {
+        dev->SetRenderTarget(0, prevRT);
+        dev->SetViewport(&prevVp);
+    }
+    if (prevRT) prevRT->Release();
+    }
 
     uint32_t tpagIndex = dynFindOrAllocTpagSlot(dw, dr->originalTpagCount);
     if (tpagIndex == UINT_MAX) {
@@ -1692,25 +2173,47 @@ static int32_t d3d9CreateSurface(Renderer* renderer, int32_t width, int32_t heig
 
     flushBatch(dr);
 
+    // RT (EDRAM) e textura de amostragem separados, como a application_surface
+    int32_t allocW = (width + 7) & ~7;
+    int32_t allocH = (height + 7) & ~7;
     IDirect3DTexture9* tex = NULL;
-    HRESULT hr = dev->CreateTexture(
-        (UINT)width, (UINT)height, 1,
-        D3DUSAGE_RENDERTARGET,
-        D3DFMT_A8R8G8B8,
-        D3DPOOL_DEFAULT,
-        &tex, NULL);
-    if (FAILED(hr) || !tex) {
-        Butterscotch_xdkDiagTrace("D3D9: surface_create CreateTexture %dx%d failed hr=0x%08X",
-                                  width, height, (unsigned)hr);
-        return -1;
-    }
-
     IDirect3DSurface9* level = NULL;
-    hr = tex->GetSurfaceLevel(0, &level);
-    if (FAILED(hr) || !level) {
-        Butterscotch_xdkDiagTrace("D3D9: surface_create GetSurfaceLevel failed hr=0x%08X", (unsigned)hr);
-        tex->Release();
-        return -1;
+    HRESULT hr = dev->CreateTexture((UINT)allocW, (UINT)allocH, 1, 0, D3DFMT_A8R8G8B8,
+                                    D3DPOOL_DEFAULT, &tex, NULL);
+    bool oversizedSurf = ((int64_t)width * (int64_t)height > 800000);
+    if (oversizedSurf) {
+        if (FAILED(hr) || !tex) {
+            Butterscotch_xdkDiagTrace("D3D9: surface_create CreateTexture %dx%d falhou hr=0x%08X", allocW, allocH, (unsigned)hr);
+            return -1;
+        }
+        Butterscotch_xdkDiagTrace("D3D9: surface %dx%d maior que a EDRAM: modo gravacao por faixas", width, height);
+    } else if (SUCCEEDED(hr) && tex) {
+        hr = createRenderTargetAliased(dev, (UINT)allocW, (UINT)allocH, &level);
+        if (FAILED(hr) || !level) {
+            Butterscotch_xdkDiagTrace("D3D9: surface_create CreateRenderTarget %dx%d falhou hr=0x%08X, usando textura RT",
+                                      allocW, allocH, (unsigned)hr);
+            tex->Release();
+            tex = NULL;
+            level = NULL;
+        }
+    } else {
+        tex = NULL;
+    }
+    if (!tex) {
+        // fallback antigo: uma textura RT única
+        hr = dev->CreateTexture((UINT)width, (UINT)height, 1, D3DUSAGE_RENDERTARGET,
+                                D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, NULL);
+        if (FAILED(hr) || !tex) {
+            Butterscotch_xdkDiagTrace("D3D9: surface_create CreateTexture %dx%d failed hr=0x%08X",
+                                      width, height, (unsigned)hr);
+            return -1;
+        }
+        hr = tex->GetSurfaceLevel(0, &level);
+        if (FAILED(hr) || !level) {
+            Butterscotch_xdkDiagTrace("D3D9: surface_create GetSurfaceLevel failed hr=0x%08X", (unsigned)hr);
+            tex->Release();
+            return -1;
+        }
     }
 
     dr->surfaceSlots[slot].texture = tex;
@@ -1718,6 +2221,8 @@ static int32_t d3d9CreateSurface(Renderer* renderer, int32_t width, int32_t heig
     dr->surfaceSlots[slot].w       = width;
     dr->surfaceSlots[slot].h       = height;
     dr->surfaceSlots[slot].inUse   = true;
+    gSlotHasContent[slot] = false;
+    gSlotForceRec[slot] = (level == NULL);
 
     Butterscotch_xdkDiagTrace("D3D9: surface_create %dx%d -> %d", width, height, slot);
     return slot;
@@ -1730,10 +2235,199 @@ static bool d3d9SurfaceExists(Renderer* renderer, int32_t surfaceID) {
     return dr->surfaceSlots[surfaceID].inUse;
 }
 
+static int32_t gActiveSurfaceSlot = -1;
+
+
+// cor (4 B) + depth D24S8 (4 B) por pixel; EDRAM tem 10 MB
+static bool slotNeedsTiling(D3D9Renderer* dr, int32_t slot) {
+    if (slot < 0 || slot >= D3D9_MAX_SURFACES || !dr->surfaceSlots[slot].inUse) return false;
+    int64_t px = (int64_t)dr->surfaceSlots[slot].w * (int64_t)dr->surfaceSlots[slot].h;
+    return px > 800000;
+}
+
+static void resolveSurfaceSlot(D3D9Renderer* dr, int32_t slot) {
+    if (slot < 0 || slot >= D3D9_MAX_SURFACES || !dr->surfaceSlots[slot].inUse) return;
+    if (slotNeedsTiling(dr, slot)) {
+        // surface gigante: não há RT; apenas encerra a gravação (materializa sob demanda)
+        if (gRecActive && gRecSlot == slot) gRecActive = false;
+        return;
+    }
+    Dev(dr)->Resolve(D3DRESOLVE_RENDERTARGET0, NULL,
+                     (IDirect3DBaseTexture9*)dr->surfaceSlots[slot].texture,
+                     NULL, 0, 0, NULL, 1.0f, 0, NULL);
+    gSlotHasContent[slot] = true;
+}
+
+static bool d3d9SetRenderTargetImpl(Renderer* renderer, int32_t surfaceID);
+
+struct SlotSavedState {
+    float offsetX, offsetY, portScaleX, portScaleY, portOffsetX, portOffsetY;
+    D3DVIEWPORT9 vp;
+    DWORD scissorEnable;
+    RECT scissorRect;
+};
+static SlotSavedState gSlotSaved;
+static bool gSlotSavedValid = false;
+
+// Guarda/restaura transform, viewport e scissor da view ao entrar/sair de surfaces
+static bool d3d9SetRenderTargetWrapped(Renderer* renderer, int32_t surfaceID);
+
+// Copia a textura da application_surface de volta para a EDRAM (1:1, sem blend)
+static void reloadAppSurfaceFromTexture(Renderer* renderer, D3D9Renderer* dr) {
+    IDirect3DDevice9* dev = Dev(dr);
+    float sOffX = dr->offsetX, sOffY = dr->offsetY;
+    float sPsx = dr->portScaleX, sPsy = dr->portScaleY;
+    float sPox = dr->portOffsetX, sPoy = dr->portOffsetY;
+    D3DVIEWPORT9 oldVp;
+    dev->GetViewport(&oldVp);
+    DWORD oldScissor = FALSE, oldBlend = TRUE;
+    dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &oldScissor);
+    dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &oldBlend);
+
+    D3DVIEWPORT9 vp;
+    vp.X = 0; vp.Y = 0;
+    vp.Width = (DWORD)dr->appSurfaceW;
+    vp.Height = (DWORD)dr->appSurfaceH;
+    vp.MinZ = 0.0f; vp.MaxZ = 1.0f;
+    dev->SetViewport(&vp);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    setApplicationSurfaceTransform(dr);
+
+    dr->renderingToApplicationSurface = false;  // evita o "present manual" do d3d9DrawSurface
+    dr->appSurfaceResolved = true;              // evita Resolve da EDRAM vazia sobre a textura
+    d3d9DrawSurface(renderer, APPLICATION_SURFACE_ID, 0, 0, -1, -1, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0xFFFFFF, 1.0f);
+    flushBatch(dr);
+    dr->renderingToApplicationSurface = true;
+    dr->appSurfaceResolved = false;
+
+    dr->offsetX = sOffX; dr->offsetY = sOffY;
+    dr->portScaleX = sPsx; dr->portScaleY = sPsy;
+    dr->portOffsetX = sPox; dr->portOffsetY = sPoy;
+    dev->SetViewport(&oldVp);
+    dev->SetRenderState(D3DRS_SCISSORTESTENABLE, oldScissor);
+    dev->SetRenderState(D3DRS_ALPHABLENDENABLE, oldBlend);
+}
+
 static bool d3d9SetRenderTarget(Renderer* renderer, int32_t surfaceID) {
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     IDirect3DDevice9* dev = Dev(dr);
+    bool toSlot = surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES && dr->surfaceSlots[surfaceID].inUse;
+    bool toApp = (surfaceID == APPLICATION_SURFACE_ID);
+    int32_t prevSlot = gActiveSurfaceSlot;
+    bool fromApp = dr->renderingToApplicationSurface && prevSlot < 0;
+
+    // surface_set_target(application_surface) com o app já ativo: guarda a view no "push"
+    // e restaura no "pop" (o reset chama setRenderTarget(app) de novo)
+    bool doPop = false;
+    if (toApp && fromApp) {
+        flushBatch(dr);
+        if (!gAppPushed) {
+            gAppSv[0] = dr->offsetX; gAppSv[1] = dr->offsetY;
+            gAppSv[2] = dr->portScaleX; gAppSv[3] = dr->portScaleY;
+            gAppSv[4] = dr->portOffsetX; gAppSv[5] = dr->portOffsetY;
+            dev->GetViewport(&gAppVp);
+            gAppScissor = FALSE;
+            dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &gAppScissor);
+            dev->GetScissorRect(&gAppScissorRect);
+            gAppPushed = true;
+        } else {
+            doPop = true;
+        }
+    }
+
+    // app -> slot: a EDRAM vai ser sobrescrita, então salva o app na textura antes
+    if (toSlot && fromApp && dr->appSurfaceTexture && !slotNeedsTiling(dr, surfaceID)) {
+        flushBatch(dr);
+        dr->appSurfaceResolved = false;
+        resolveApplicationSurface(dr);
+        gAppSavedForSlot = true;
+    }
+
+    bool ok = d3d9SetRenderTargetWrapped(renderer, surfaceID);
+    if (!ok) return false;
+    if (doPop) {
+        dr->offsetX = gAppSv[0]; dr->offsetY = gAppSv[1];
+        dr->portScaleX = gAppSv[2]; dr->portScaleY = gAppSv[3];
+        dr->portOffsetX = gAppSv[4]; dr->portOffsetY = gAppSv[5];
+        dev->SetViewport(&gAppVp);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, gAppScissor);
+        if (gAppScissor) dev->SetScissorRect(&gAppScissorRect);
+        gAppPushed = false;
+    }
+
+    // entrou em um slot: limpa (primeiro uso) ou recarrega o conteúdo anterior
+    if (toSlot && prevSlot != surfaceID && !slotNeedsTiling(dr, surfaceID)) {
+        if (gSlotHasContent[surfaceID]) {
+            DWORD oldBlend = TRUE;
+            dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &oldBlend);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            d3d9DrawSurface(renderer, surfaceID, 0, 0, -1, -1, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0xFFFFFF, 1.0f);
+            flushBatch(dr);
+            dev->SetRenderState(D3DRS_ALPHABLENDENABLE, oldBlend);
+        } else {
+            dev->Clear(0, NULL, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0);
+        }
+    }
+
+    // voltou ao app a partir de um slot: restaura o conteúdo do app na EDRAM
+    if (toApp && prevSlot >= 0 && gAppSavedForSlot && dr->appSurfaceTexture) {
+        reloadAppSurfaceFromTexture(renderer, dr);
+        gAppSavedForSlot = false;
+    }
+    return true;
+}
+
+static bool d3d9SetRenderTargetWrapped(Renderer* renderer, int32_t surfaceID) {
+    D3D9Renderer* dr = (D3D9Renderer*)renderer;
+    IDirect3DDevice9* dev = Dev(dr);
+    bool toSlot = surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES && dr->surfaceSlots[surfaceID].inUse;
+    bool fromSlot = gActiveSurfaceSlot >= 0;
+
+    if (toSlot && !fromSlot) {
+        flushBatch(dr);
+        gSlotSaved.offsetX = dr->offsetX;
+        gSlotSaved.offsetY = dr->offsetY;
+        gSlotSaved.portScaleX = dr->portScaleX;
+        gSlotSaved.portScaleY = dr->portScaleY;
+        gSlotSaved.portOffsetX = dr->portOffsetX;
+        gSlotSaved.portOffsetY = dr->portOffsetY;
+        dev->GetViewport(&gSlotSaved.vp);
+        gSlotSaved.scissorEnable = 0;
+        dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &gSlotSaved.scissorEnable);
+        dev->GetScissorRect(&gSlotSaved.scissorRect);
+        gSlotSavedValid = true;
+    }
+
+    bool ok = d3d9SetRenderTargetImpl(renderer, surfaceID);
+
+    if (ok && !toSlot && fromSlot && gSlotSavedValid) {
+        dr->offsetX = gSlotSaved.offsetX;
+        dr->offsetY = gSlotSaved.offsetY;
+        dr->portScaleX = gSlotSaved.portScaleX;
+        dr->portScaleY = gSlotSaved.portScaleY;
+        dr->portOffsetX = gSlotSaved.portOffsetX;
+        dr->portOffsetY = gSlotSaved.portOffsetY;
+        dev->SetViewport(&gSlotSaved.vp);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, gSlotSaved.scissorEnable);
+        if (gSlotSaved.scissorEnable) dev->SetScissorRect(&gSlotSaved.scissorRect);
+        gSlotSavedValid = false;
+    }
+    return ok;
+}
+
+static bool d3d9SetRenderTargetImpl(Renderer* renderer, int32_t surfaceID) {
+    D3D9Renderer* dr = (D3D9Renderer*)renderer;
+    IDirect3DDevice9* dev = Dev(dr);
     static int logged = 0;
+
+    // Xbox 360: ao sair de um slot, copia a EDRAM para a textura dele
+    if (gActiveSurfaceSlot >= 0 && gActiveSurfaceSlot != surfaceID) {
+        flushBatch(dr);
+        resolveSurfaceSlot(dr, gActiveSurfaceSlot);
+    }
+    gActiveSurfaceSlot = (surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES &&
+                          dr->surfaceSlots[surfaceID].inUse) ? surfaceID : -1;
 
     if (surfaceID == APPLICATION_SURFACE_ID) {
         if (!dr->appSurfaceLevel) return false;
@@ -1758,6 +2452,12 @@ static bool d3d9SetRenderTarget(Renderer* renderer, int32_t surfaceID) {
 
     if (surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES && dr->surfaceSlots[surfaceID].inUse) {
         flushBatch(dr);
+        if (slotNeedsTiling(dr, surfaceID)) {
+            recBegin(surfaceID);
+            dr->renderingToApplicationSurface = false;
+            setApplicationSurfaceTransform(dr);
+            return true;
+        }
         HRESULT hr = dev->SetRenderTarget(0, (IDirect3DSurface9*)dr->surfaceSlots[surfaceID].level);
         if (FAILED(hr)) {
             d3d9DiagLimited(&logged, 64, "D3D9: SetRenderTarget(surface %d) failed hr=0x%08X", surfaceID, (unsigned)hr);
@@ -1771,7 +2471,7 @@ static bool d3d9SetRenderTarget(Renderer* renderer, int32_t surfaceID) {
         dev->SetViewport(&vp);
         dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
         dr->renderingToApplicationSurface = false;
-        setGameTargetTransform(dr);
+        setApplicationSurfaceTransform(dr);
         return true;
     }
 
@@ -1835,6 +2535,14 @@ static float d3d9GetSurfaceHeight(Renderer* renderer, int32_t surfaceID) {
     return 0.0f;
 }
 static void d3d9DrawSurface(Renderer* renderer, int32_t surfaceID, int32_t srcLeft, int32_t srcTop, int32_t srcWidth, int32_t srcHeight, float x, float y, float xscale, float yscale, float angleDeg, uint32_t color, float alpha) {
+    if (gRecActive) {
+        static int recDrawLog = 0;
+        d3d9DiagLimited(&recDrawLog, 8, "D3D9: draw_surface durante gravacao de surface gigante ignorado (id=%d)", surfaceID);
+        return;
+    }
+    if (surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES && surfaceID == gRecSlot) {
+        recMaterializeSlot((D3D9Renderer*)renderer, surfaceID);
+    }
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     IDirect3DTexture9* srcTexture = NULL;
     int32_t srcFullW = 0, srcFullH = 0, srcAllocW = 0, srcAllocH = 0;
@@ -1856,15 +2564,22 @@ static void d3d9DrawSurface(Renderer* renderer, int32_t surfaceID, int32_t srcLe
         srcTexture = (IDirect3DTexture9*)dr->surfaceSlots[surfaceID].texture;
         srcFullW = dr->surfaceSlots[surfaceID].w;
         srcFullH = dr->surfaceSlots[surfaceID].h;
-        srcAllocW = dr->surfaceSlots[surfaceID].w;
-        srcAllocH = dr->surfaceSlots[surfaceID].h;
+        srcAllocW = (dr->surfaceSlots[surfaceID].w + 7) & ~7;
+        srcAllocH = (dr->surfaceSlots[surfaceID].h + 7) & ~7;
     } else {
         static int logged = 0;
         d3d9DiagLimited(&logged, 128, "D3D9: draw_surface unsupported id=%d src=%d,%d %dx%d", surfaceID, srcLeft, srcTop, srcWidth, srcHeight);
         return;
     }
 
-    if (isAppSurface && dr->renderingToApplicationSurface) {
+    bool appSelfCopy = false;
+    if (isAppSurface && dr->renderingToApplicationSurface && gInWorldView) {
+        // o jogo desenha o app surface dentro do mundo (ex.: obj_teacup): copia sobre si mesmo
+        flushBatch(dr);
+        dr->appSurfaceResolved = false;
+        resolveApplicationSurface(dr);
+        appSelfCopy = true;
+    } else if (isAppSurface && dr->renderingToApplicationSurface) {
         static int switchLogged = 0;
         flushBatch(dr);
         resolveApplicationSurface(dr);
@@ -1879,6 +2594,25 @@ static void d3d9DrawSurface(Renderer* renderer, int32_t surfaceID, int32_t srcLe
                         x, y, xscale, yscale,
                         dr->appSurfaceW, dr->appSurfaceH, dr->screenW, dr->screenH,
                         dr->portScaleX, dr->portScaleY);
+        {
+            static int viewLog = 0;
+            Runner* rr = renderer->runner;
+            if (rr) {
+                GMLCamera* cam = Runner_getCameraForView(rr, 0);
+                const char* objName = "?";
+                if (rr->vmContext && rr->vmContext->currentInstance && renderer->dataWin) {
+                    int32_t oi = rr->vmContext->currentInstance->objectIndex;
+                    if (oi >= 0 && (uint32_t)oi < renderer->dataWin->objt.count) objName = renderer->dataWin->objt.objects[oi].name;
+                }
+                d3d9DiagLimited(&viewLog, 16,
+                    "D3D9: present manual por obj=%s views=%d v0(alloc=%d pos=%d,%d size=%dx%d) cur=%d room=%dx%d",
+                    objName, rr->viewsEnabled ? 1 : 0, cam ? (cam->allocated ? 1 : 0) : -1,
+                    cam ? (int)cam->viewX : -1, cam ? (int)cam->viewY : -1,
+                    cam ? (int)cam->viewWidth : -1, cam ? (int)cam->viewHeight : -1, (int)rr->viewCurrent,
+                    rr->currentRoom ? (int)rr->currentRoom->width : -1,
+                    rr->currentRoom ? (int)rr->currentRoom->height : -1);
+            }
+        }
         Dev(dr)->Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_XRGB(0, 0, 0), 1.0f, 0);
         applyPointSampling(Dev(dr));
     }
@@ -1974,6 +2708,7 @@ static void d3d9DrawSurface(Renderer* renderer, int32_t surfaceID, int32_t srcLe
     transformPoint(dr, cx[2], cy[2], &sx, &sy); setVertex(&v[2], sx, sy, u1, v1, cr, cg, cb, ca);
     transformPoint(dr, cx[3], cy[3], &sx, &sy); setVertex(&v[3], sx, sy, u0, v1, cr, cg, cb, ca);
     dev->DrawPrimitiveUP(D3DPT_QUADLIST, 1, v, sizeof(SpriteVertex));
+    if (appSelfCopy) dr->appSurfaceResolved = false;
 
     if (manualPostAppSurface) {
         dr->offsetX = savedOffsetX;
@@ -2006,6 +2741,10 @@ static void d3d9SurfaceResize(Renderer* renderer, int32_t surfaceID, int32_t wid
     }
 }
 static void d3d9SurfaceFree(Renderer* renderer, int32_t surfaceID) {
+    if (surfaceID >= 0 && surfaceID < D3D9_MAX_SURFACES) { gSlotHasContent[surfaceID] = false; gSlotForceRec[surfaceID] = false; }
+    if (gRecSlot == surfaceID) {
+        recReset();
+    }
     D3D9Renderer* dr = (D3D9Renderer*)renderer;
     if (surfaceID < 0 || surfaceID >= D3D9_MAX_SURFACES) return;
     if (!dr->surfaceSlots[surfaceID].inUse) return;
@@ -2022,6 +2761,7 @@ static void d3d9SurfaceFree(Renderer* renderer, int32_t surfaceID) {
     }
     dr->surfaceSlots[surfaceID].w = 0;
     dr->surfaceSlots[surfaceID].h = 0;
+    if (gActiveSurfaceSlot == surfaceID) gActiveSurfaceSlot = -1;
     dr->surfaceSlots[surfaceID].inUse = false;
 
     Butterscotch_xdkDiagTrace("D3D9: surface_free slot=%d", surfaceID);

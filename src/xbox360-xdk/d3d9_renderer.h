@@ -12,7 +12,7 @@
 
 // ===[ surface_create support ]===
 #ifndef D3D9_MAX_SURFACES
-#define D3D9_MAX_SURFACES 16
+#define D3D9_MAX_SURFACES 128
 #endif
 
 typedef struct {

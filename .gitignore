@@ -32,3 +32,5 @@ oxdk/Makefile.link
 oxdk/Makefile.plat
 oxdk/Makefile.rt
 oxdk/oxdk_compat.h
+*.bak_*
+*.bak.*

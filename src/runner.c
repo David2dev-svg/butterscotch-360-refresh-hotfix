@@ -3556,6 +3556,9 @@ void Runner_step(Runner* runner) {
 // * surface_reset_target is like a "pop"
 // * The top surface is the one that gets rendered to
 
+// -1 marca slot livre na pilha; a application_surface (id -1) é guardada como -2
+#define SURFACE_STACK_APP (-2)
+
 static int32_t findFreeStackSlot(Runner* runner) {
     repeat(MAX_SURFACES, i) {
         if (runner->surfaceStack[i] == -1) return i;
@@ -3572,11 +3575,13 @@ static int32_t findStackTop(Runner* runner) {
 
 bool Runner_surfaceSetTarget(Runner* runner, int32_t surfaceID) {
     if (runner->renderer == nullptr) return false;
+    // id negativo que não é a application_surface = surface inválida (ex.: -1)
+    if (0 > surfaceID && surfaceID != runner->applicationSurfaceId) return false;
 
     int32_t slot = findFreeStackSlot(runner);
     if (slot == -1) return false;
 
-    runner->surfaceStack[slot] = surfaceID;
+    runner->surfaceStack[slot] = (surfaceID == -1) ? SURFACE_STACK_APP : surfaceID;
     runner->renderer->vtable->flush(runner->renderer);
     return runner->renderer->vtable->setRenderTarget(runner->renderer, surfaceID);
 }
@@ -3591,7 +3596,7 @@ bool Runner_surfaceResetTarget(Runner* runner) {
     runner->renderer->vtable->flush(runner->renderer);
 
     int32_t newTop = findStackTop(runner);
-    int32_t newTarget = newTop == -1 ? runner->applicationSurfaceId : runner->surfaceStack[newTop];
+    int32_t newTarget = newTop == -1 ? runner->applicationSurfaceId : (runner->surfaceStack[newTop] == SURFACE_STACK_APP ? -1 : runner->surfaceStack[newTop]);
     runner->renderer->vtable->setRenderTarget(runner->renderer, newTarget);
     return true;
 }
@@ -3599,7 +3604,7 @@ bool Runner_surfaceResetTarget(Runner* runner) {
 int32_t Runner_surfaceGetTarget(Runner* runner) {
     int32_t top = findStackTop(runner);
     if (top == -1) return runner->applicationSurfaceId;
-    return runner->surfaceStack[top];
+    return runner->surfaceStack[top] == SURFACE_STACK_APP ? -1 : runner->surfaceStack[top];
 }
 
 void Runner_beginFrame(Runner* runner, int32_t gameW, int32_t gameH, int32_t windowW, int32_t windowH) {

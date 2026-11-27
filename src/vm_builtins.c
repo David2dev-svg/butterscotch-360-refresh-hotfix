@@ -3208,6 +3208,26 @@ static RValue builtin_camera_get_view_height(VMContext* ctx, RValue* args, int32
 }
 
 static RValue builtin_camera_set_view_pos(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (argCount >= 3) {
+        static int campos_cam_obj = 0;
+        static int lastObj = -2, lastX = -99999, lastY = -99999;
+        Instance* ci = ctx->currentInstance;
+        int curObj = ci ? (int) ci->objectIndex : -1;
+        int nx = RValue_toInt32(args[1]);
+        int ny = RValue_toInt32(args[2]);
+        if (xdkTraceRoomIndex(ctx) == 79 && (curObj != lastObj || nx != lastX || ny != lastY) && campos_cam_obj < 0) {
+            campos_cam_obj++;
+            lastObj = curObj; lastX = nx; lastY = ny;
+            const char* oname = "?";
+            if (curObj >= 0 && (uint32_t) curObj < ctx->runner->dataWin->objt.count) oname = ctx->runner->dataWin->objt.objects[curObj].name;
+            GMLCamera* cb = Runner_getCameraById(ctx->runner, RValue_toInt32(args[0]));
+            XDK_SURFACE_TRACE("GML: camera_set_view_pos obj=%s cam=%d set=%d,%d before=%d,%d code=%s frame=%d room=%d %s",
+                oname, RValue_toInt32(args[0]), nx, ny,
+                cb ? (int) cb->viewX : -1, cb ? (int) cb->viewY : -1,
+                ctx->currentCodeName ? ctx->currentCodeName : "?", (int) ctx->runner->frameCount,
+                xdkTraceRoomIndex(ctx), xdkTraceRoomName(ctx));
+        }
+    }
     if (3 > argCount) return RValue_makeUndefined();
     Runner* runner = ctx->runner;
     GMLCamera* camera = Runner_getCameraById(runner, RValue_toInt32(args[0]));
@@ -3231,6 +3251,17 @@ static RValue builtin_camera_set_view_mat(VMContext* ctx, RValue* args, int32_t 
     camera->viewMatCenterY = (int32_t) lround(-m.m[Matrix_getIndex(3, 1)]);
     camera->viewX = camera->viewMatCenterX - camera->viewWidth / 2;
     camera->viewY = camera->viewMatCenterY - camera->viewHeight / 2;
+    {
+        static int camMatLog = 0;
+        if (camMatLog++ < 0) XDK_SURFACE_TRACE("GML: camera_set_view_mat(cam=%d) m00=%.3f m01=%.3f m10=%.3f m11=%.3f trans=%.2f,%.2f -> center=%d,%d view=%d,%d %dx%d room=%d %s",
+            RValue_toInt32(args[0]),
+            (double) m.m[Matrix_getIndex(0, 0)], (double) m.m[Matrix_getIndex(0, 1)],
+            (double) m.m[Matrix_getIndex(1, 0)], (double) m.m[Matrix_getIndex(1, 1)],
+            (double) m.m[Matrix_getIndex(3, 0)], (double) m.m[Matrix_getIndex(3, 1)],
+            (int) camera->viewMatCenterX, (int) camera->viewMatCenterY,
+            (int) camera->viewX, (int) camera->viewY, (int) camera->viewWidth, (int) camera->viewHeight,
+            xdkTraceRoomIndex(ctx), xdkTraceRoomName(ctx));
+    }
     return RValue_makeUndefined();
 }
 
@@ -3248,6 +3279,15 @@ static RValue builtin_camera_set_proj_mat(VMContext* ctx, RValue* args, int32_t 
     if (m11 != 0.0) camera->viewHeight = (int32_t) lround(GMLReal_fabs(2.0 / m11));
     camera->viewX = camera->viewMatCenterX - camera->viewWidth / 2;
     camera->viewY = camera->viewMatCenterY - camera->viewHeight / 2;
+    {
+        static int camProjLog = 0;
+        if (camProjLog++ < 0) XDK_SURFACE_TRACE("GML: camera_set_proj_mat(cam=%d) m00=%.5f m11=%.5f m22=%.5f m23=%.5f m32=%.5f -> view=%d,%d %dx%d room=%d %s",
+            RValue_toInt32(args[0]),
+            (double) m.m[Matrix_getIndex(0, 0)], (double) m.m[Matrix_getIndex(1, 1)],
+            (double) m.m[Matrix_getIndex(2, 2)], (double) m.m[Matrix_getIndex(2, 3)], (double) m.m[Matrix_getIndex(3, 2)],
+            (int) camera->viewX, (int) camera->viewY, (int) camera->viewWidth, (int) camera->viewHeight,
+            xdkTraceRoomIndex(ctx), xdkTraceRoomName(ctx));
+    }
     return RValue_makeUndefined();
 }
 
@@ -3295,6 +3335,12 @@ static RValue builtin_camera_set_view_border(VMContext* ctx, RValue* args, int32
 }
 
 static RValue builtin_camera_set_view_size(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (argCount >= 3) {
+        static int log_camera_set_view_size = 0;
+        if (log_camera_set_view_size++ < 60) XDK_SURFACE_TRACE("GML: camera_set_view_size(cam=%d, %d, %d) room=%d %s",
+            RValue_toInt32(args[0]), RValue_toInt32(args[1]), RValue_toInt32(args[2]),
+            xdkTraceRoomIndex(ctx), xdkTraceRoomName(ctx));
+    }
     if (3 > argCount) return RValue_makeUndefined();
     Runner* runner = ctx->runner;
     GMLCamera* camera = Runner_getCameraById(runner, RValue_toInt32(args[0]));
@@ -8974,6 +9020,28 @@ static RValue builtin_merge_color(MAYBE_UNUSED VMContext* ctx, RValue* args, MAY
 }
 
 static RValue builtin_surface_create(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    if (argCount >= 2 && RValue_toInt32(args[0]) == 96 && RValue_toInt32(args[1]) == 250 && xdkTraceRoomIndex(ctx) == 79) {
+        static int snapDone = 0;
+        if (snapDone < 0) {
+            snapDone++;
+            Runner* rr = ctx->runner;
+            GMLCamera* sc = Runner_getCameraById(rr, 0);
+            XDK_SURFACE_TRACE("SNAP battle #%d camera=%d,%d %dx%d frame=%d", snapDone,
+                sc ? (int) sc->viewX : -1, sc ? (int) sc->viewY : -1,
+                sc ? (int) sc->viewWidth : -1, sc ? (int) sc->viewHeight : -1, (int) rr->frameCount);
+            int32_t cnt = (int32_t) arrlen(rr->instances);
+            int shown = 0;
+            repeat(cnt, si) {
+                Instance* in = rr->instances[si];
+                if (in == nullptr || !in->active) continue;
+                const char* nm = "?";
+                if (in->objectIndex >= 0 && (uint32_t) in->objectIndex < rr->dataWin->objt.count) nm = rr->dataWin->objt.objects[in->objectIndex].name;
+                if (strstr(nm, "solid") != nullptr || strstr(nm, "Solid") != nullptr) continue;
+                if (shown++ >= 70) break;
+                XDK_SURFACE_TRACE("SNAP obj=%s pos=%d,%d", nm, (int) in->x, (int) in->y);
+            }
+        }
+    }
     int32_t width = (int32_t) RValue_toReal(args[0]);
     int32_t height = (int32_t) RValue_toReal(args[1]);
     Runner* runner = ctx->runner;
@@ -9000,6 +9068,14 @@ static RValue builtin_surface_exists(VMContext* ctx, RValue* args, MAYBE_UNUSED 
 }
 
 static RValue builtin_surface_set_target(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    if (argCount >= 1) {
+        static int stLog = 0;
+        if (xdkTraceRoomIndex(ctx) == 79 && stLog < 0) {
+            stLog++;
+            XDK_SURFACE_TRACE("GML: set_target(%d) code=%s frame=%d", RValue_toInt32(args[0]),
+                ctx->currentCodeName ? ctx->currentCodeName : "?", (int) ctx->runner->frameCount);
+        }
+    }
     int32_t surfaceId = (int32_t) RValue_toReal(args[0]);
 
     Runner* runner = ctx->runner;
@@ -12754,6 +12830,126 @@ static RValue builtin_path_start(VMContext* ctx, RValue* args, int32_t argCount)
 }
 
 // path_get_length(path) - returns total length of the path in pixels
+// path_set_closed(path, closed)
+static RValue builtin_path_set_closed(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (2 > argCount) return RValue_makeUndefined();
+    Runner* runner = ctx->runner;
+    int32_t idx = RValue_toInt32(args[0]);
+    if (0 > idx || (uint32_t) idx >= runner->dataWin->path.count) return RValue_makeUndefined();
+    GamePath* p = &runner->dataWin->path.paths[idx];
+    p->isClosed = RValue_toBool(args[1]);
+    GamePath_computeInternal(p);
+    return RValue_makeUndefined();
+}
+
+// path_set_precision(path, n) - 1..8
+static RValue builtin_path_set_precision(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (2 > argCount) return RValue_makeUndefined();
+    Runner* runner = ctx->runner;
+    int32_t idx = RValue_toInt32(args[0]);
+    if (0 > idx || (uint32_t) idx >= runner->dataWin->path.count) return RValue_makeUndefined();
+    int32_t prec = RValue_toInt32(args[1]);
+    if (1 > prec) prec = 1;
+    if (prec > 8) prec = 8;
+    GamePath* p = &runner->dataWin->path.paths[idx];
+    p->precision = prec;
+    GamePath_computeInternal(p);
+    return RValue_makeUndefined();
+}
+
+// draw_path(path, x, y, absolute) - desenha o caminho como linhas na cor de desenho atual
+static RValue builtin_draw_path(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (4 > argCount) return RValue_makeUndefined();
+    Runner* runner = ctx->runner;
+    if (runner->renderer == nullptr) return RValue_makeUndefined();
+    int32_t idx = RValue_toInt32(args[0]);
+    if (0 > idx || (uint32_t) idx >= runner->dataWin->path.count) return RValue_makeUndefined();
+    GamePath* p = &runner->dataWin->path.paths[idx];
+
+    bool useInternal = (p->internalPoints != nullptr && p->internalPointCount >= 2);
+    uint32_t n = 0;
+    if (useInternal) {
+        n = (uint32_t) p->internalPointCount;
+    } else if (p->points != nullptr && p->pointCount >= 2) {
+        n = (uint32_t) p->pointCount;
+    }
+    if (2 > n) return RValue_makeUndefined();
+
+    float* xs = (float*) malloc(n * 2 * sizeof(float));
+    if (xs == nullptr) return RValue_makeUndefined();
+    float* ys = xs + n;
+    for (uint32_t i = 0; n > i; i++) {
+        if (useInternal) {
+            xs[i] = (float) p->internalPoints[i].x;
+            ys[i] = (float) p->internalPoints[i].y;
+        } else {
+            xs[i] = (float) p->points[i].x;
+            ys[i] = (float) p->points[i].y;
+        }
+    }
+
+    float offX = 0.0f;
+    float offY = 0.0f;
+    if (!RValue_toBool(args[3])) {
+        float fx = (p->points != nullptr && p->pointCount > 0) ? (float) p->points[0].x : xs[0];
+        float fy = (p->points != nullptr && p->pointCount > 0) ? (float) p->points[0].y : ys[0];
+        offX = (float) RValue_toReal(args[1]) - fx;
+        offY = (float) RValue_toReal(args[2]) - fy;
+    }
+
+    Renderer* r = runner->renderer;
+    for (uint32_t i = 1; n > i; i++) {
+        r->vtable->drawLine(r, xs[i - 1] + offX, ys[i - 1] + offY,
+                            xs[i] + offX, ys[i] + offY, 1.0f, r->drawColor, r->drawAlpha);
+    }
+    if (p->isClosed) {
+        float dx = xs[n - 1] - xs[0];
+        float dy = ys[n - 1] - ys[0];
+        if (dx * dx + dy * dy > 0.0001f) {
+            r->vtable->drawLine(r, xs[n - 1] + offX, ys[n - 1] + offY,
+                                xs[0] + offX, ys[0] + offY, 1.0f, r->drawColor, r->drawAlpha);
+        }
+    }
+    free(xs);
+    return RValue_makeUndefined();
+}
+
+// draw_ellipse(x1, y1, x2, y2, outline)
+static RValue builtin_draw_ellipse(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (5 > argCount) return RValue_makeUndefined();
+    Runner* runner = ctx->runner;
+    if (runner->renderer == nullptr) return RValue_makeUndefined();
+    float x1 = (float) RValue_toReal(args[0]);
+    float y1 = (float) RValue_toReal(args[1]);
+    float x2 = (float) RValue_toReal(args[2]);
+    float y2 = (float) RValue_toReal(args[3]);
+    bool outline = RValue_toBool(args[4]);
+    float cx = (x1 + x2) * 0.5f;
+    float cy = (y1 + y2) * 0.5f;
+    float rx = fabsf(x2 - x1) * 0.5f;
+    float ry = fabsf(y2 - y1) * 0.5f;
+
+    Renderer* r = runner->renderer;
+    int32_t segments = Renderer_normalizeCirclePrecision(r->circlePrecision);
+    if (4 > segments) segments = 4;
+    float step = 6.2831853f / (float) segments;
+    float prevX = cx + rx;
+    float prevY = cy;
+    for (int32_t i = 1; segments >= i; i++) {
+        float angle = step * (float) i;
+        float curX = cx + rx * cosf(angle);
+        float curY = cy + ry * sinf(angle);
+        if (outline) {
+            r->vtable->drawLine(r, prevX, prevY, curX, curY, 1.0f, r->drawColor, r->drawAlpha);
+        } else {
+            r->vtable->drawTriangle(r, cx, cy, prevX, prevY, curX, curY, false);
+        }
+        prevX = curX;
+        prevY = curY;
+    }
+    return RValue_makeUndefined();
+}
+
 static RValue builtin_path_get_length(VMContext* ctx, RValue* args, int32_t argCount) {
     if (1 > argCount) return RValue_makeReal(0.0);
     Runner* runner = ctx->runner;
@@ -14109,6 +14305,7 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "draw_line_width_color", builtin_draw_line_width_colour);
     VM_registerBuiltin(ctx, "draw_triangle", builtin_draw_triangle);
     VM_registerBuiltin(ctx, "draw_circle", builtin_draw_circle);
+    VM_registerBuiltin(ctx, "draw_ellipse", builtin_draw_ellipse);
     VM_registerBuiltin(ctx, "draw_set_circle_precision", builtin_draw_set_circle_precision);
     VM_registerBuiltin(ctx, "draw_get_circle_precision", builtin_draw_get_circle_precision);
     VM_registerBuiltin(ctx, "draw_set_colour", builtin_draw_set_colour);
@@ -14315,6 +14512,9 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "path_add_point", builtin_path_add_point);
     VM_registerBuiltin(ctx, "path_exists", builtin_path_exists);
     VM_registerBuiltin(ctx, "path_delete", builtin_path_delete);
+    VM_registerBuiltin(ctx, "path_set_closed", builtin_path_set_closed);
+    VM_registerBuiltin(ctx, "path_set_precision", builtin_path_set_precision);
+    VM_registerBuiltin(ctx, "draw_path", builtin_draw_path);
 
     // Timeline
     VM_registerBuiltin(ctx, "timeline_exists", builtin_timeline_exists);
