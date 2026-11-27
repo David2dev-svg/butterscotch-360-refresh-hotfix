@@ -358,11 +358,14 @@ static void recordCurrentBatch(D3D9Renderer* dr) {
     gRecMaterialized = false;
 }
 
+static uint32_t gPerfBatches = 0;
+static uint32_t gPerfQuads = 0;
 static void flushBatchReal(D3D9Renderer* dr);
 static bool gFlatDebug = false;
 
 // DIAGNOSTICO: na room 78, desenha cada página de textura como bloco de cor sólida
 static void flushBatch(D3D9Renderer* dr) {
+    if (dr->quadCount > 0 && !gRecActive) { gPerfBatches++; gPerfQuads += (uint32_t)dr->quadCount; }
     if (gFlatDebug && dr->quadCount > 0 && dr->currentTextureIndex >= 0 && !gRecActive) {
         float cr = 0.6f, cg = 0.3f, cb = 0.9f;
         switch (dr->currentTextureIndex) {
@@ -474,6 +477,25 @@ static void ensureTextureCacheRoom(D3D9Renderer* dr) {
 }
 
 static uint32_t gTexFailFrame[512];
+
+
+// Despeja a página original usada há mais tempo, só se estiver parada há mais de minAge frames
+static bool evictStalePage(D3D9Renderer* dr, uint32_t minAge) {
+    uint32_t victim = UINT_MAX;
+    uint32_t oldest = UINT_MAX;
+    for (uint32_t i = 0; i < dr->originalTexturePageCount && i < dr->textureCount; i++) {
+        if (!dr->textures[i]) continue;
+        if ((int32_t)i == dr->currentTextureIndex) continue;
+        uint32_t used = dr->textureLastUsedFrame ? dr->textureLastUsedFrame[i] : 0;
+        if (used < oldest) { oldest = used; victim = i; }
+    }
+    if (victim == UINT_MAX) return false;
+    if ((uint32_t)dr->frameCounter - oldest < minAge) return false;
+    Butterscotch_xdkDiagTrace("D3D9: MEM varredura despejando pagina %u (parada ha %u frames)",
+                              victim, (unsigned)((uint32_t)dr->frameCounter - oldest));
+    releaseTexturePage(dr, victim);
+    return true;
+}
 
 static bool evictOldestPage(D3D9Renderer* dr, uint32_t keep) {
     uint32_t victim = UINT_MAX;
@@ -872,6 +894,44 @@ static void d3d9EndFrame(Renderer* renderer) {
     if (tEnd1 - gDiagFrameStart > 500) {
         Butterscotch_xdkDiagTrace("D3D9: FRAME LENTO begin->end=%u ms (present=%u ms)",
                                   (unsigned)(tEnd1 - gDiagFrameStart), (unsigned)(tEnd1 - tEnd0));
+    }
+    {
+        static uint32_t pFrames = 0, pRender = 0, pPresent = 0, pMax = 0, pLastEnd = 0;
+        static uint32_t pMemTick = 0;
+        uint32_t frameDt = pLastEnd ? (uint32_t)(tEnd1 - pLastEnd) : 0;
+        pLastEnd = tEnd1;
+        pFrames++;
+        pRender += (uint32_t)(tEnd0 - gDiagFrameStart);
+        pPresent += (uint32_t)(tEnd1 - tEnd0);
+        if (frameDt > pMax) pMax = frameDt;
+        pMemTick++;
+        if ((pMemTick % 60) == 0) {
+            MEMORYSTATUS ms;
+            ms.dwLength = sizeof(ms);
+            GlobalMemoryStatus(&ms);
+            if (ms.dwAvailPhys < 40u * 1024u * 1024u) {
+                for (int k = 0; k < 4 && ms.dwAvailPhys < 64u * 1024u * 1024u; k++) {
+                    if (!evictStalePage(dr, 120)) break;
+                    GlobalMemoryStatus(&ms);
+                }
+            }
+            if ((pMemTick % 600) == 0) {
+                Butterscotch_xdkDiagTrace("D3D9: MEM livre=%u MB paginas=%d", (unsigned)(ms.dwAvailPhys >> 20), (int)dr->loadedTexturePages);
+            }
+        }
+        if (pFrames >= 120) {
+            float avgRender = (float)pRender / (float)pFrames;
+            float avgPresent = (float)pPresent / (float)pFrames;
+            float avgFrame = 0.0f;
+            avgFrame = avgRender + avgPresent;
+            Butterscotch_xdkDiagTrace("D3D9: PERF render=%.1f ms present=%.1f ms (render+present=%.1f) maxframe=%u ms lotes/frame=%u quads/frame=%u room=%d",
+                avgRender, avgPresent, avgFrame, (unsigned)pMax,
+                (unsigned)(gPerfBatches / pFrames), (unsigned)(gPerfQuads / pFrames),
+                renderer->runner ? (int)renderer->runner->currentRoomIndex : -1);
+            pFrames = pRender = pPresent = pMax = 0;
+            gPerfBatches = 0;
+            gPerfQuads = 0;
+        }
     }
 }
 

@@ -5346,6 +5346,23 @@ static RValue builtin_audio_sound_gain(VMContext* ctx, RValue* args, MAYBE_UNUSE
     return RValue_makeUndefined();
 }
 
+// audio_set_master_gain(listener_index, gain)
+static RValue builtin_audio_set_master_gain(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (2 > argCount) return RValue_makeUndefined();
+    AudioSystem* audio = getAudioSystem(ctx);
+    if (audio == nullptr || audio->vtable->setMasterGain == nullptr) return RValue_makeUndefined();
+    float gain = (float) RValue_toReal(args[1]);
+    if (0.0f > gain) gain = 0.0f;
+    audio->vtable->setMasterGain(audio, gain);
+    return RValue_makeUndefined();
+}
+
+// audio_group_set_gain(group, gain, time): sem controle por grupo neste AudioSystem
+static RValue builtin_audio_group_set_gain(VMContext* ctx, RValue* args, int32_t argCount) {
+    (void) ctx; (void) args; (void) argCount;
+    return RValue_makeUndefined();
+}
+
 static RValue builtin_audio_sound_pitch(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
     AudioSystem* audio = getAudioSystem(ctx);
     if (audio == nullptr) return RValue_makeUndefined();
@@ -12857,6 +12874,113 @@ static RValue builtin_path_set_precision(VMContext* ctx, RValue* args, int32_t a
     return RValue_makeUndefined();
 }
 
+// Copia o caminho calculado (ou os pontos definidos) para arrays temporários: xs[0..n), ys = xs + n
+static uint32_t pathCollectPoints(GamePath* p, float** outXs) {
+    bool useInternal = (p->internalPoints != nullptr && p->internalPointCount >= 2);
+    uint32_t n = 0;
+    if (useInternal) n = (uint32_t) p->internalPointCount;
+    else if (p->points != nullptr && p->pointCount >= 1) n = (uint32_t) p->pointCount;
+    *outXs = nullptr;
+    if (0 == n) return 0;
+    float* xs = (float*) malloc(n * 2 * sizeof(float));
+    if (xs == nullptr) return 0;
+    for (uint32_t i = 0; n > i; i++) {
+        if (useInternal) {
+            xs[i] = (float) p->internalPoints[i].x;
+            xs[n + i] = (float) p->internalPoints[i].y;
+        } else {
+            xs[i] = (float) p->points[i].x;
+            xs[n + i] = (float) p->points[i].y;
+        }
+    }
+    *outXs = xs;
+    return n;
+}
+
+static RValue pathGetCoord(VMContext* ctx, RValue* args, int32_t argCount, bool wantY) {
+    if (2 > argCount) return RValue_makeReal(0.0);
+    Runner* runner = ctx->runner;
+    int32_t idx = RValue_toInt32(args[0]);
+    if (0 > idx || (uint32_t) idx >= runner->dataWin->path.count) return RValue_makeReal(0.0);
+    GamePath* p = &runner->dataWin->path.paths[idx];
+    float* xs = nullptr;
+    uint32_t n = pathCollectPoints(p, &xs);
+    if (xs == nullptr || 0 == n) return RValue_makeReal(0.0);
+    float* ys = xs + n;
+    if (1 == n) {
+        double r = wantY ? ys[0] : xs[0];
+        free(xs);
+        return RValue_makeReal(r);
+    }
+    bool closed = p->isClosed;
+    uint32_t segs = closed ? n : (n - 1);
+    double total = 0.0;
+    for (uint32_t i = 0; segs > i; i++) {
+        uint32_t b = (i + 1) % n;
+        double dx = (double) xs[b] - (double) xs[i];
+        double dy = (double) ys[b] - (double) ys[i];
+        total += sqrt(dx * dx + dy * dy);
+    }
+    double pos = RValue_toReal(args[1]);
+    if (closed) {
+        pos = pos - floor(pos);
+    } else {
+        if (0.0 > pos) pos = 0.0;
+        if (pos > 1.0) pos = 1.0;
+    }
+    double result = wantY ? ys[0] : xs[0];
+    if (total > 0.0) {
+        double target = pos * total;
+        double acc = 0.0;
+        for (uint32_t i = 0; segs > i; i++) {
+            uint32_t b = (i + 1) % n;
+            double dx = (double) xs[b] - (double) xs[i];
+            double dy = (double) ys[b] - (double) ys[i];
+            double seg = sqrt(dx * dx + dy * dy);
+            if (acc + seg >= target || i == segs - 1) {
+                double t = (seg > 0.0) ? (target - acc) / seg : 0.0;
+                if (0.0 > t) t = 0.0;
+                if (t > 1.0) t = 1.0;
+                double a0 = wantY ? (double) ys[i] : (double) xs[i];
+                double a1 = wantY ? (double) ys[b] : (double) xs[b];
+                result = a0 + (a1 - a0) * t;
+                break;
+            }
+            acc += seg;
+        }
+    }
+    free(xs);
+    return RValue_makeReal(result);
+}
+
+// path_get_x(path, position) - position em 0..1 ao longo do comprimento
+static RValue builtin_path_get_x(VMContext* ctx, RValue* args, int32_t argCount) {
+    return pathGetCoord(ctx, args, argCount, false);
+}
+
+// path_get_y(path, position)
+static RValue builtin_path_get_y(VMContext* ctx, RValue* args, int32_t argCount) {
+    return pathGetCoord(ctx, args, argCount, true);
+}
+
+// path_set_kind(path, kind) - 0 = linhas retas, 1 = curva suave
+static RValue builtin_path_set_kind(VMContext* ctx, RValue* args, int32_t argCount) {
+    if (2 > argCount) return RValue_makeUndefined();
+    Runner* runner = ctx->runner;
+    int32_t idx = RValue_toInt32(args[0]);
+    if (0 > idx || (uint32_t) idx >= runner->dataWin->path.count) return RValue_makeUndefined();
+    GamePath* p = &runner->dataWin->path.paths[idx];
+    p->isSmooth = (0 != RValue_toInt32(args[1]));
+    GamePath_computeInternal(p);
+    return RValue_makeUndefined();
+}
+
+// Funções sem efeito no console (só para não gerar "Unknown function")
+static RValue builtin_noop_window(VMContext* ctx, RValue* args, int32_t argCount) {
+    (void) ctx; (void) args; (void) argCount;
+    return RValue_makeUndefined();
+}
+
 // draw_path(path, x, y, absolute) - desenha o caminho como linhas na cor de desenho atual
 static RValue builtin_draw_path(VMContext* ctx, RValue* args, int32_t argCount) {
     if (4 > argCount) return RValue_makeUndefined();
@@ -14014,6 +14138,8 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "audio_is_paused", builtin_audio_is_paused);
     VM_registerBuiltin(ctx, "audio_sound_length", builtin_audio_sound_length);
     VM_registerBuiltin(ctx, "audio_sound_gain", builtin_audio_sound_gain);
+    VM_registerBuiltin(ctx, "audio_set_master_gain", builtin_audio_set_master_gain);
+    VM_registerBuiltin(ctx, "audio_group_set_gain", builtin_audio_group_set_gain);
     VM_registerBuiltin(ctx, "audio_sound_pitch", builtin_audio_sound_pitch);
     VM_registerBuiltin(ctx, "audio_sound_get_gain", builtin_audio_sound_get_gain);
     VM_registerBuiltin(ctx, "audio_sound_get_pitch", builtin_audio_sound_get_pitch);
@@ -14514,6 +14640,10 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "path_delete", builtin_path_delete);
     VM_registerBuiltin(ctx, "path_set_closed", builtin_path_set_closed);
     VM_registerBuiltin(ctx, "path_set_precision", builtin_path_set_precision);
+    VM_registerBuiltin(ctx, "path_get_x", builtin_path_get_x);
+    VM_registerBuiltin(ctx, "path_get_y", builtin_path_get_y);
+    VM_registerBuiltin(ctx, "path_set_kind", builtin_path_set_kind);
+    VM_registerBuiltin(ctx, "window_enable_borderless_fullscreen", builtin_noop_window);
     VM_registerBuiltin(ctx, "draw_path", builtin_draw_path);
 
     // Timeline
