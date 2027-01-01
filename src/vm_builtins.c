@@ -46,12 +46,13 @@ static const char* xdkTraceRoomName(VMContext* ctx) {
     if (ctx == NULL || ctx->runner == NULL || ctx->runner->currentRoom == NULL) return "(none)";
     return ctx->runner->currentRoom->name ? ctx->runner->currentRoom->name : "(null)";
 }
-
+#endif
+// This is used even in a non-Xbox build, so don't put it in the conditional.
 static int32_t xdkTraceRoomIndex(VMContext* ctx) {
     if (ctx == NULL || ctx->runner == NULL) return -1;
     return ctx->runner->currentRoomIndex;
 }
-#endif
+
 #include "file_system.h"
 #include "md5.h"
 #include "sha1.h"
